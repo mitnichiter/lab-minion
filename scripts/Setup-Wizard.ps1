@@ -46,7 +46,7 @@ function Add-Worker([string]$Operation,[string]$DeviceName='') {
         if (-not $started) { throw 'Could not start the setup worker.' }
         $script:workerOutput=$process.StandardOutput.ReadToEndAsync(); $script:workerError=$process.StandardError.ReadToEndAsync()
         $bytes=[Text.Encoding]::UTF8.GetBytes($json)
-        $process.StandardInput.BaseStream.Write($bytes,0,$bytes.Length); $process.StandardInput.Close()
+        $process.StandardInput.BaseStream.Write($bytes,0,$bytes.Length); $process.StandardInput.BaseStream.Close()
     } catch {
         $message=$_.Exception.Message
         if ($started -and -not $process.HasExited) { $process.Kill(); $process.WaitForExit() }

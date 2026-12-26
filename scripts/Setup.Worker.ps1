@@ -67,7 +67,8 @@ try {
         [void]$builder.Append($buffer,0,$count)
         if ($builder.Length -gt $script:MaxRequestBytes) { throw 'Worker input exceeds 16 KiB.' }
     }
-    $json = $builder.ToString()
+    # Process.StandardInput may emit its parent's UTF-8 preamble; Console.In retains it.
+    $json = $builder.ToString().TrimStart([char]0xFEFF)
     if ([Text.Encoding]::UTF8.GetByteCount($json) -gt $script:MaxRequestBytes) { throw 'Worker input exceeds 16 KiB.' }
     try { $inputData = ConvertFrom-Json -InputObject $json } catch { throw 'Setup worker received an invalid JSON request.' }
     $operation = [string]$inputData.Operation

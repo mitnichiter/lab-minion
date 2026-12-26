@@ -43,7 +43,7 @@ function Invoke-PreviewWorker {
         $json = ConvertTo-Json -InputObject @{Operation='install';Preview=$true;Request=@{DeviceName='Test Device'}} -Compress
         $bytes = [Text.Encoding]::UTF8.GetBytes($json)
         $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
-        $process.StandardInput.Close()
+        $process.StandardInput.BaseStream.Close()
         if (-not $process.WaitForExit(30000)) {
             $process.Kill(); $process.WaitForExit()
             $partialOutput = $stdoutTask.GetAwaiter().GetResult()
@@ -73,8 +73,10 @@ $unrelatedWorkingDirectory = Join-Path ([IO.Path]::GetTempPath()) ('Unrelated Wo
 $oldProgramFiles = $env:ProgramFiles
 $oldProgramData = $env:ProgramData
 $oldSetupExecutable = $env:LABMINION_SETUP_EXECUTABLE
+$oldInputEncoding = [Console]::InputEncoding
 $locationPushed = $false
 try {
+    [Console]::InputEncoding = [Text.Encoding]::UTF8
     $null = New-Item -ItemType Directory -Path $payload
     $null = New-Item -ItemType Directory -Path $unrelatedWorkingDirectory
     $env:ProgramFiles = Join-Path $payload 'Program Files'
@@ -191,6 +193,7 @@ try {
     Assert-SetupHandoff ((ConvertTo-LabMinionWindowsArgument 'C:\tail\') -ceq '"C:\tail\\"') 'Trailing backslashes inside quoted arguments must be doubled.'
     Write-Output 'Setup handoff regression passed: real installer preflight, child worker paths, safe partial-recovery planning, preserved unknown data, payload failures, and redacted errors; no installation performed.'
 } finally {
+    [Console]::InputEncoding = $oldInputEncoding
     if ($locationPushed) { Pop-Location }
     $env:ProgramFiles = $oldProgramFiles
     $env:ProgramData = $oldProgramData
