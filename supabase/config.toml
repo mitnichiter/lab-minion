@@ -1,0 +1,35 @@
+project_id = "lab-minion"
+
+[api]
+enabled = true
+schemas = ["public", "graphql_public"]
+extra_search_path = ["public", "extensions"]
+max_rows = 1000
+
+[db]
+major_version = 15
+
+
+[functions.setup-health]
+verify_jwt = false
+
+[functions.register-device]
+verify_jwt = false
+
+[functions.device-retire]
+verify_jwt = false
+
+[functions.ingest]
+verify_jwt = false
+
+[functions.control-grant]
+verify_jwt = true
+
+[functions.device-sync]
+verify_jwt = false
+
+[functions.admin-bootstrap]
+verify_jwt = false
+
+[functions.admin-api]
+verify_jwt = false
