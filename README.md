@@ -17,11 +17,17 @@ Actions** before running a build. The workflow fails if the secret is missing
 or invalid; it does not create fallback credentials.
 
 After a successful run, download the `LabMinion-Admin-APK` artifact from the
-workflow run. It contains `LabMinion-Admin.apk` and any unit-test reports.
+workflow run. It contains `LabMinion-Admin.apk`; test reports are a separate artifact.
 Install this APK on the dedicated administrator phone for its one-time
 bootstrap. The app does not use an administrator login; treat the APK as a
 credential, distribute it only to the authorized administrator, and do not
 publish or reuse it as a general client build.
+
+This initial APK is debug-signed, not a production release. The optional
+**Android UI smoke** workflow runs its emulator entirely on GitHub and requires
+a fresh, separate `LABMINION_QA_PROVISIONING_JSON` secret with the same fields.
+Never use the administrator phone's bootstrap code for emulator tests. Revoke
+the test client and remove its secret after the run.
 
 ## Build without deploying
 
