@@ -72,7 +72,7 @@ jobs:
           PY
 
       - name: Test and build debug APK
-        run: ./android/gradlew -p android --no-daemon :app:testDebugUnitTest :app:assembleDebug
+        run: bash ./android/gradlew -p android --no-daemon :app:testDebugUnitTest :app:assembleDebug
 
       - name: Stage APK for download
         run: |
