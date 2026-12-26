@@ -9,10 +9,23 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
 $script:MaxRequestBytes = 16384
 $script:MaxResponseBytes = 1048576
-$operation = ''
+$script:Operation = ''
 $script:Secrets = @()
+$script:Warnings = New-Object 'System.Collections.Generic.List[string]'
+$script:Diagnostics = New-Object 'System.Collections.Generic.List[string]'
+function ConvertTo-WorkerDiagnosticText([string]$Message, [int]$MaxLength = 512) {
+    foreach ($secret in @($script:Secrets)) { if ($secret) { $Message = $Message.Replace($secret, '[redacted]') } }
+    if ($Message.Length -gt $MaxLength) { $Message = $Message.Substring(0, $MaxLength - 3) + '...' }
+    return $Message
+}
+function Add-WorkerWarning([string]$Message, [bool]$Auxiliary = $false) {
+    $target = $script:Warnings
+    if ($Auxiliary) { $target = $script:Diagnostics }
+    if ($target.Count -lt 8) { $target.Add((ConvertTo-WorkerDiagnosticText $Message)) }
+}
 function Write-Result($Value) {
-    $json = ConvertTo-Json -InputObject $Value -Depth 8 -Compress
+    $json = ConvertTo-Json -InputObject $Value -Depth 8 -Compress -WarningAction Stop
+    foreach ($secret in @($script:Secrets)) { if ($secret) { $json = $json.Replace($secret, '[redacted]') } }
     if ([Text.Encoding]::UTF8.GetByteCount($json) -gt $script:MaxResponseBytes) { $json = '{"Success":false,"Message":"Worker response exceeded the allowed size."}' }
     [Console]::Out.WriteLine($json)
 }
@@ -55,7 +68,9 @@ $stream=$response.GetResponseStream(); $memory=New-Object IO.MemoryStream; $buff
         return [pscustomobject]@{Available=$true;LabName=$Project.LabName}
     } finally { if ($response) { $response.Dispose() } }
 }
-try {
+function Invoke-WorkerOperation {
+    # All auxiliary records are captured at the call boundary, never rendered by the host.
+    $WarningPreference = 'Continue'
     if ([string]::IsNullOrWhiteSpace($entryScriptPath)) { throw 'Cannot resolve setup worker entry script path.' }
     $entryScriptPath = [IO.Path]::GetFullPath($entryScriptPath)
     $script:WorkerDirectory = [IO.Path]::GetDirectoryName($entryScriptPath)
@@ -71,28 +86,54 @@ try {
     $json = $builder.ToString().TrimStart([char]0xFEFF)
     if ([Text.Encoding]::UTF8.GetByteCount($json) -gt $script:MaxRequestBytes) { throw 'Worker input exceeds 16 KiB.' }
     try { $inputData = ConvertFrom-Json -InputObject $json } catch { throw 'Setup worker received an invalid JSON request.' }
-    $operation = [string]$inputData.Operation
+    $script:Operation = [string]$inputData.Operation
     $project = Read-Project
-    switch ($operation) {
-        'health' { $health = Invoke-Health $project; Write-Result @{Success=$true;Available=$true;LabName=$health.LabName} }
+    switch ($script:Operation) {
+        'health' { $health = Invoke-Health $project; return [pscustomobject]@{Success=$true;Available=$true;LabName=$health.LabName} }
         'install' {
             if (-not $inputData.Request) { throw 'Install request is missing.' }
             . (Join-Path $script:WorkerDirectory 'Setup.Model.ps1')
             $request = New-LabMinionSetupRequest -PayloadDirectory $PayloadDirectory -DeviceName ([string]$inputData.Request.DeviceName) -Preview:([bool]$inputData.Preview)
             . $commonScriptPath
-            $result = Invoke-LabMinionSetupRequest -Request $request -Action Install -Preview:([bool]$inputData.Preview)
-            Write-Result $result
+            return Invoke-LabMinionSetupRequest -Request $request -Action Install -Preview:([bool]$inputData.Preview)
         }
         'uninstall' {
             . $commonScriptPath
-            $result = Invoke-LabMinionUninstallRequest -PayloadDirectory $PayloadDirectory -Preview:([bool]$inputData.Preview)
-            Write-Result $result
+            return Invoke-LabMinionUninstallRequest -PayloadDirectory $PayloadDirectory -Preview:([bool]$inputData.Preview)
         }
         default { throw 'Unsupported setup worker operation.' }
     }
+}
+$results = New-Object 'System.Collections.Generic.List[object]'
+try {
+    Invoke-WorkerOperation 2>&1 3>&1 4>&1 5>&1 6>&1 | ForEach-Object {
+        if ($_ -is [Management.Automation.WarningRecord]) { Add-WorkerWarning $_.Message }
+        elseif ($_ -is [Management.Automation.InformationRecord]) { Add-WorkerWarning ('[Information] ' + [string]$_.MessageData) $true }
+        elseif ($_ -is [Management.Automation.VerboseRecord]) { Add-WorkerWarning ('[Verbose] ' + $_.Message) $true }
+        elseif ($_ -is [Management.Automation.DebugRecord]) { Add-WorkerWarning ('[Debug] ' + $_.Message) $true }
+        elseif ($_ -is [Management.Automation.ErrorRecord]) { throw $_ }
+        else {
+            if ($results.Count -ge 1) { throw 'Setup operation returned more than one result.' }
+            $results.Add($_)
+        }
+    }
+    if ($results.Count -ne 1 -or $null -eq $results[0] -or
+        -not $results[0].PSObject.Properties['Success'] -or $results[0].Success -isnot [bool]) {
+        throw 'Setup operation did not return a single structured result with Boolean Success.'
+    }
+    $result = $results[0]
+    if ($result.PSObject.Properties['Warnings']) {
+        foreach ($warning in @($result.Warnings)) { Add-WorkerWarning ([string]$warning) }
+        $result.PSObject.Properties.Remove('Warnings')
+    }
 } catch {
-    $message = $_.Exception.Message
-    foreach ($secret in @($script:Secrets)) { if ($secret) { $message = $message.Replace($secret,'[redacted]') } }
-    $retryable = $operation -eq 'install' -and -not (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'Lab Minion')) -and -not (Test-Path -LiteralPath (Join-Path $env:ProgramData 'LabMinion'))
-    Write-Result @{Success=$false;Message=$message;Retryable=$retryable}
+    $message = ConvertTo-WorkerDiagnosticText $_.Exception.Message 8192
+    $retryable = $script:Operation -eq 'install' -and -not (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'Lab Minion')) -and -not (Test-Path -LiteralPath (Join-Path $env:ProgramData 'LabMinion'))
+    $result = [pscustomobject]@{Success=$false;Message=$message;Retryable=$retryable}
+}
+# Preserve warnings ahead of lower-priority informational diagnostics within the shared limit.
+foreach ($diagnostic in $script:Diagnostics) { Add-WorkerWarning $diagnostic }
+if ($script:Warnings.Count) { $result | Add-Member -NotePropertyName Warnings -NotePropertyValue $script:Warnings.ToArray() }
+try { Write-Result $result } catch {
+    Write-Result ([pscustomobject]@{Success=$false;Message=(ConvertTo-WorkerDiagnosticText $_.Exception.Message 8192);Warnings=$script:Warnings.ToArray()})
 }

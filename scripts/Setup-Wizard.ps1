@@ -27,6 +27,11 @@ function Set-Id($Control,[string]$Name) { $Control.Name=$Name; [System.Windows.A
 function Set-Status([string]$Text,[bool]$IsError=$false) { $script:status.Text=$Text; $script:status.Foreground=if($IsError){[System.Windows.Media.Brushes]::Firebrick}else{[System.Windows.Media.Brushes]::DimGray} }
 function New-Button([string]$Name,[string]$Text) { $c=New-Object System.Windows.Controls.Button; Set-Id $c $Name; $c.Content=$Text; $c.Padding='14,8'; $c.Margin='4'; $c.MinWidth=96; return $c }
 function Add-Child($Parent,$Child) { [void]$Parent.Children.Add($Child) }
+function Show-WorkerWarnings($Result) {
+    if ($Result -and $Result.PSObject.Properties['Warnings']) {
+        foreach ($warning in @($Result.Warnings)) { $script:result.AppendText("`nWarning: " + [string]$warning) }
+    }
+}
 function Add-Worker([string]$Operation,[string]$DeviceName='') {
     if ($script:activeProcess) { Set-Status 'A request is already running.' $true; return }
     $data = @{Operation=$Operation;Preview=[bool]$Preview}
@@ -87,6 +92,7 @@ function Finish-Worker {
             Set-Status 'Preview validation complete; nothing was removed.'
             $script:actionButton.Visibility='Collapsed'
         }
+        Show-WorkerWarnings $result
         return
     }
     $validSuccess = $exitCode -eq 0 -and $result -and $result.PSObject.Properties['Success'] -and $result.Success -eq $true
@@ -102,6 +108,7 @@ function Finish-Worker {
         elseif (-not [string]::IsNullOrWhiteSpace($stderr)) { $message += "`n" + $stderr.Trim() }
         elseif ($readError) { $message += "`n" + $readError }
         $script:result.Text="Setup did not complete.`n$message`nNo success is reported."
+        Show-WorkerWarnings $result
         Set-Status 'Setup did not complete. See the details above; select the text to copy it.' $true
         if ($operation -eq 'health') {
             $script:healthReady=$false
@@ -132,6 +139,7 @@ function Finish-Worker {
             $script:actionButton.Visibility='Collapsed'
         }
     }
+    Show-WorkerWarnings $result
 }
 $window=New-Object System.Windows.Window; $window.Title='Lab Minion Setup'; $window.Width=620; $window.Height=440; $window.MinWidth=500; $window.MinHeight=360; $window.WindowStartupLocation='CenterScreen'; $window.FontFamily='Segoe UI'; $window.FontSize=14; $window.Background=[System.Windows.Media.Brushes]::White
 $grid=New-Object System.Windows.Controls.Grid; $grid.Margin='30'; foreach($height in @('Auto','*','Auto')){$row=New-Object System.Windows.Controls.RowDefinition;$row.Height=$height;[void]$grid.RowDefinitions.Add($row)}

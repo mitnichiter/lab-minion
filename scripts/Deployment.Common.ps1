@@ -332,14 +332,28 @@ function Invoke-LabMinionSetupRequest {
         $payloadDirectory = [IO.Path]::GetFullPath([string]$Request.PayloadDirectory)
         $installer = Join-Path (Join-Path $payloadDirectory 'scripts') 'Install-LabMinion.ps1'
         if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) { throw "Bundled installer is missing: $installer" }
-        $preflight = & $installer -SourceDirectory $payloadDirectory -DeviceName ([string]$Request.DeviceName) -SetupExecutable $env:LABMINION_SETUP_EXECUTABLE -ValidateOnly
-        if (-not $preflight -or -not $preflight.Validated) { throw 'Installer preflight did not return a validated command plan.' }
+        $preflightResults = @(& $installer -SourceDirectory $payloadDirectory -DeviceName ([string]$Request.DeviceName) -SetupExecutable $env:LABMINION_SETUP_EXECUTABLE -ValidateOnly)
+        if ($preflightResults.Count -ne 1 -or $null -eq $preflightResults[0] -or
+            -not $preflightResults[0].PSObject.Properties['Validated'] -or
+            $preflightResults[0].Validated -isnot [bool] -or -not $preflightResults[0].Validated) {
+            throw 'Installer preflight did not return a single validated command plan.'
+        }
+        $preflight = $preflightResults[0]
         if ($previewRequested) {
             $message = 'Installer preflight validated payload, destinations, setup executable, and command plan. No system changes were made.'
             if ($preflight.Recovery) { $message += ' ' + $preflight.Recovery.Message + ' Windows service, task, firewall, and uninstall-entry checks are pending administrator-approved installation.' }
             return [pscustomobject]@{ Success = $false; Preview = $true; Validated = $true; ServiceState = $null; AgentStatus = $null; Recovery = $preflight.Recovery; Message = $message }
         }
-        $installation = & $installer -SourceDirectory $payloadDirectory -DeviceName $Request.DeviceName -SetupExecutable $env:LABMINION_SETUP_EXECUTABLE -Confirm:$false
+        $installationResults = @(& $installer -SourceDirectory $payloadDirectory -DeviceName $Request.DeviceName -SetupExecutable $env:LABMINION_SETUP_EXECUTABLE -Confirm:$false)
+        if ($installationResults.Count -ne 1 -or $null -eq $installationResults[0] -or
+            -not $installationResults[0].PSObject.Properties['Success'] -or $installationResults[0].Success -isnot [bool]) {
+            throw 'Installer did not return a single structured installation result.'
+        }
+        $installation = $installationResults[0]
+        if (-not $installation.Success) {
+            if ($installation.PSObject.Properties['Message'] -and $installation.Message) { throw ([string]$installation.Message) }
+            throw 'Installer did not report a successful installation.'
+        }
         $agent = Join-Path $payloadDirectory 'minion-agent.exe'
         $config = Join-Path $env:ProgramData 'LabMinion\config.toml'
         $service = Get-Service -Name LabMinion -ErrorAction Stop
@@ -368,8 +382,13 @@ function Invoke-LabMinionSetupRequest {
     }
     $uninstaller = Join-Path (Join-Path ([IO.Path]::GetFullPath([string]$Request.PayloadDirectory)) 'scripts') 'Uninstall-LabMinion.ps1'
     if (-not (Test-Path -LiteralPath $uninstaller -PathType Leaf)) { throw "Bundled uninstaller is missing: $uninstaller" }
-    $output = & $uninstaller -DataDirectory (Join-Path $env:ProgramData 'LabMinion') -Confirm:$false
-    return ($output | ConvertFrom-Json)
+    $output = @(& $uninstaller -DataDirectory (Join-Path $env:ProgramData 'LabMinion') -Confirm:$false)
+    $result = ConvertFrom-Json -InputObject ($output -join [Environment]::NewLine)
+    if ($null -eq $result -or $result -is [array] -or
+        -not $result.PSObject.Properties['Success'] -or $result.Success -isnot [bool]) {
+        throw 'Uninstaller did not return a single structured removal result.'
+    }
+    return $result
 }
 
 function Invoke-LabMinionUninstallRequest {

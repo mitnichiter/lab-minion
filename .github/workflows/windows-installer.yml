@@ -18,7 +18,8 @@ permissions:
 
 concurrency:
   group: windows-installer-${{ github.ref }}
-  cancel-in-progress: true
+  # Do not cancel a runner while its smoke device still needs cloud retirement.
+  cancel-in-progress: false
 
 jobs:
   installer:
@@ -43,6 +44,10 @@ jobs:
       - name: Bundle single-file graphical installer
         shell: powershell
         run: .\scripts\Package-Release.ps1
+      - name: Install, enroll, verify service, and uninstall on hosted Windows
+        shell: powershell
+        timeout-minutes: 8
+        run: .\scripts\Test-InstalledSetup.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: LabMinion-Windows-Setup

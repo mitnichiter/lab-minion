@@ -19,14 +19,18 @@ function Assert-NoInstallation {
 }
 
 function Invoke-PreviewWorker {
-    param([string]$Case = 'valid payload')
+    param(
+        [string]$Case = 'valid payload',
+        [string]$PayloadDirectory = $payload,
+        [hashtable]$InputData = @{Operation='install';Preview=$true;Request=@{DeviceName='Test Device'}}
+    )
     $startInfo = New-Object Diagnostics.ProcessStartInfo
     $startInfo.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $workerPath = Join-Path $payload 'scripts\Setup.Worker.ps1'
+    $workerPath = Join-Path $PayloadDirectory 'scripts\Setup.Worker.ps1'
     # Windows PowerShell startup restores its platform ProgramFiles/ProgramData values.
     # Set fixture roots inside the child before invoking the real worker script.
-    $bootstrap = '$ProgressPreference = ''SilentlyContinue''; $env:ProgramFiles = ''' + $env:ProgramFiles.Replace("'", "''") + '''; $env:ProgramData = ''' + $env:ProgramData.Replace("'", "''") + '''; & ''' + $workerPath.Replace("'", "''") + ''' -PayloadDirectory ''' + $payload.Replace("'", "''") + ''''
-    $bootstrapPath = Join-Path $payload 'preview-worker-bootstrap.ps1'
+    $bootstrap = '$ProgressPreference = ''SilentlyContinue''; $env:ProgramFiles = ''' + $env:ProgramFiles.Replace("'", "''") + '''; $env:ProgramData = ''' + $env:ProgramData.Replace("'", "''") + '''; & ''' + $workerPath.Replace("'", "''") + ''' -PayloadDirectory ''' + $PayloadDirectory.Replace("'", "''") + ''''
+    $bootstrapPath = Join-Path $PayloadDirectory 'preview-worker-bootstrap.ps1'
     [IO.File]::WriteAllText($bootstrapPath, $bootstrap, (New-Object Text.UTF8Encoding($true)))
     $startInfo.Arguments = '-NoLogo -NoProfile -NonInteractive -File ' + (ConvertTo-LabMinionWindowsArgument $bootstrapPath)
     $startInfo.WorkingDirectory = $unrelatedWorkingDirectory
@@ -40,7 +44,7 @@ function Invoke-PreviewWorker {
         if (-not $process.Start()) { throw 'Could not start preview worker regression.' }
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
         $stderrTask = $process.StandardError.ReadToEndAsync()
-        $json = ConvertTo-Json -InputObject @{Operation='install';Preview=$true;Request=@{DeviceName='Test Device'}} -Compress
+        $json = ConvertTo-Json -InputObject $InputData -Compress
         $bytes = [Text.Encoding]::UTF8.GetBytes($json)
         $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
         $process.StandardInput.BaseStream.Close()
@@ -53,7 +57,10 @@ function Invoke-PreviewWorker {
         $stdout = $stdoutTask.GetAwaiter().GetResult()
         $stderr = $stderrTask.GetAwaiter().GetResult()
         Assert-SetupHandoff ($process.ExitCode -eq 0 -and [string]::IsNullOrWhiteSpace($stderr)) ("Preview worker must return structured JSON, not a PowerShell host error: $stderr")
-        $result = ConvertFrom-Json -InputObject $stdout
+        Assert-SetupHandoff ([Text.Encoding]::UTF8.GetByteCount($stdout) -le 1048576) "Worker stdout must remain bounded for $Case."
+        Assert-SetupHandoff ($stdout.Trim().StartsWith('{') -and $stdout.Trim().EndsWith('}')) "Worker stdout must contain only a JSON object for $Case."
+        $result = ConvertFrom-Json -InputObject $stdout -ErrorAction Stop
+        Assert-SetupHandoff ($result -is [pscustomobject] -and $result.Success -is [bool]) "Worker stdout must contain exactly one result object for $Case."
         return [pscustomobject]@{ Result=$result; Text=$stdout }
     } finally { $process.Dispose() }
 }
@@ -68,8 +75,22 @@ function Assert-PreviewFailure {
     return $response
 }
 
+function Assert-WorkerWarnings {
+    param([Parameter(Mandatory)]$Response, [Parameter(Mandatory)][string]$RegistrationKey)
+    Assert-SetupHandoff (-not $Response.Text.Contains($RegistrationKey) -and -not $Response.Text.Contains($RegistrationKey.Substring(0, 20))) 'Worker stdout must never expose a registration key, including a fragment produced by truncating before redaction.'
+    $result = $Response.Result
+    Assert-SetupHandoff ([bool]$result.PSObject.Properties['Warnings']) 'An emitted operation warning must remain available as structured diagnostics.'
+    Assert-SetupHandoff ($result.Warnings -is [array] -and $result.Warnings.Count -gt 0 -and $result.Warnings.Count -le 8) 'Worker warnings must be a nonempty JSON array with at most eight entries.'
+    foreach ($warning in $result.Warnings) {
+        Assert-SetupHandoff ($warning -is [string] -and $warning.Length -le 512) 'Each worker warning must be a string bounded to 512 characters.'
+    }
+    Assert-SetupHandoff (($result.Warnings -join "`n").Contains('Fixture warning with registration key [redacted]')) 'Structured diagnostics must preserve the operation warning while redacting its registration key.'
+    Assert-SetupHandoff (($result.Warnings -join "`n").Contains('Fixture long warning ' + ('x' * 470) + '[redacted]')) 'Long diagnostics must redact the complete registration key before truncation.'
+}
+
 $payload = Join-Path ([IO.Path]::GetTempPath()) ('Lab Minion Bundle Root ' + [guid]::NewGuid().ToString('N'))
 $unrelatedWorkingDirectory = Join-Path ([IO.Path]::GetTempPath()) ('Unrelated Working Directory ' + [guid]::NewGuid().ToString('N'))
+$streamPayload = Join-Path ([IO.Path]::GetTempPath()) ('Lab Minion Stream Fixture ' + [guid]::NewGuid().ToString('N'))
 $oldProgramFiles = $env:ProgramFiles
 $oldProgramData = $env:ProgramData
 $oldSetupExecutable = $env:LABMINION_SETUP_EXECUTABLE
@@ -114,6 +135,52 @@ try {
     Assert-SetupHandoff ($response.Result.PSObject.Properties['Preview'] -and $response.Result.PSObject.Properties['Validated'] -and $response.Result.Preview -eq $true -and $response.Result.Validated -eq $true -and -not $response.Result.Success -and $null -eq $response.Result.ServiceState -and $null -eq $response.Result.AgentStatus) ("The fresh worker process must reach the same installer preflight from an unrelated working directory. Actual response: " + $response.Text)
 
     Assert-NoInstallation
+    # Only this copied payload replaces operations; the actual installer preflight cases above and below remain intact.
+    Copy-Item -LiteralPath $payload -Destination $streamPayload -Recurse
+    $fixtureInstaller = Join-Path $streamPayload 'scripts\Install-LabMinion.ps1'
+    $fixtureUninstaller = Join-Path $streamPayload 'scripts\Uninstall-LabMinion.ps1'
+    $installerParameters = @'
+[CmdletBinding(SupportsShouldProcess=$true)]
+param([string]$SourceDirectory, [string]$DeviceName, [string]$SetupExecutable, [switch]$ValidateOnly)
+'@
+    $operationDiagnostics = @'
+$fixtureProject = Get-Content -LiteralPath (Join-Path ([IO.Path]::GetDirectoryName($PSScriptRoot)) 'supabase\project.json') -Raw | ConvertFrom-Json
+$fixtureKey = [string]$fixtureProject.registration_key
+Write-Warning ('Fixture warning with registration key ' + $fixtureKey)
+Write-Host ('Fixture host output ' + $fixtureKey)
+Write-Information ('Fixture information output ' + $fixtureKey) -InformationAction Continue
+Write-Verbose ('Fixture verbose output ' + $fixtureKey) -Verbose
+$DebugPreference = 'Continue'
+Write-Debug ('Fixture debug output ' + $fixtureKey)
+Write-Warning ('Fixture long warning ' + ('x' * 470) + $fixtureKey + ('y' * 1024))
+foreach ($number in 1..12) { Write-Warning ('Fixture extra warning ' + $number) }
+'@
+    [IO.File]::WriteAllText($fixtureInstaller, ($installerParameters + "`r`n" + $operationDiagnostics + "`r`nthrow ('Fixture underlying install failure: ' + " + '$fixtureKey)'), (New-Object Text.UTF8Encoding($true)))
+    $response = Invoke-PreviewWorker -PayloadDirectory $streamPayload -Case 'warning and auxiliary streams before an install exception'
+    Assert-WorkerWarnings -Response $response -RegistrationKey $project.registration_key
+    Assert-SetupHandoff (-not $response.Result.Success -and $response.Result.Message -ceq 'Fixture underlying install failure: [redacted]' -and (-not $response.Result.PSObject.Properties['Validated'] -or -not $response.Result.Validated)) 'Warnings must not mask the underlying install failure or report validation success.'
+    Assert-NoInstallation
+
+    $previewResult = @'
+if (-not $ValidateOnly) { throw 'The stream fixture must only be invoked for installer validation.' }
+return [pscustomobject]@{Validated=$true;Recovery=$null}
+'@
+    [IO.File]::WriteAllText($fixtureInstaller, ($installerParameters + "`r`n" + $operationDiagnostics + "`r`n" + $previewResult), (New-Object Text.UTF8Encoding($true)))
+    $response = Invoke-PreviewWorker -PayloadDirectory $streamPayload -Case 'warning and auxiliary streams before a validated preview'
+    Assert-WorkerWarnings -Response $response -RegistrationKey $project.registration_key
+    Assert-SetupHandoff ($response.Result.Preview -eq $true -and $response.Result.Validated -eq $true -and -not $response.Result.Success -and $null -eq $response.Result.ServiceState -and $null -eq $response.Result.AgentStatus) 'A warning-bearing validated preview must remain parseable without claiming an installed or enrolled device.'
+    Assert-NoInstallation
+
+    $uninstallerParameters = @'
+[CmdletBinding(SupportsShouldProcess=$true)]
+param([string]$DataDirectory)
+'@
+    [IO.File]::WriteAllText($fixtureUninstaller, ($uninstallerParameters + "`r`n" + $operationDiagnostics + "`r`nthrow ('Fixture underlying uninstall failure: ' + " + '$fixtureKey)'), (New-Object Text.UTF8Encoding($true)))
+    $response = Invoke-PreviewWorker -PayloadDirectory $streamPayload -InputData @{Operation='uninstall';Preview=$false} -Case 'warning and auxiliary streams before an uninstall exception'
+    Assert-WorkerWarnings -Response $response -RegistrationKey $project.registration_key
+    Assert-SetupHandoff (-not $response.Result.Success -and $response.Result.Message -ceq 'Fixture underlying uninstall failure: [redacted]') 'Warnings must not mask the underlying uninstall failure or report removal success.'
+    Assert-NoInstallation
+
     foreach ($relativePath in @('scripts\Install-LabMinion.ps1', 'scripts\Deployment.Common.ps1', 'scripts\Uninstall-LabMinion.ps1', 'minion-desktop.exe')) {
         $path = Join-Path $payload $relativePath
         $heldPath = $path + '.held'
@@ -191,14 +258,14 @@ try {
     Assert-SetupHandoff ((ConvertTo-LabMinionWindowsArgument 'C:\Lab Minion\agent.exe') -ceq '"C:\Lab Minion\agent.exe"') 'Windows arguments with spaces must be quoted.'
     Assert-SetupHandoff ((ConvertTo-LabMinionWindowsArgument 'a"b') -ceq '"a\"b"') 'Embedded quotes must use Windows command-line escaping.'
     Assert-SetupHandoff ((ConvertTo-LabMinionWindowsArgument 'C:\tail\') -ceq '"C:\tail\\"') 'Trailing backslashes inside quoted arguments must be doubled.'
-    Write-Output 'Setup handoff regression passed: real installer preflight, child worker paths, safe partial-recovery planning, preserved unknown data, payload failures, and redacted errors; no installation performed.'
+    Write-Output 'Setup handoff regression passed: real installer preflight, child worker paths, structured warning diagnostics, safe partial-recovery planning, preserved unknown data, payload failures, and redacted errors; no installation performed.'
 } finally {
     [Console]::InputEncoding = $oldInputEncoding
     if ($locationPushed) { Pop-Location }
     $env:ProgramFiles = $oldProgramFiles
     $env:ProgramData = $oldProgramData
     $env:LABMINION_SETUP_EXECUTABLE = $oldSetupExecutable
-    foreach ($temporaryDirectory in @($payload, $unrelatedWorkingDirectory)) {
+    foreach ($temporaryDirectory in @($payload, $streamPayload, $unrelatedWorkingDirectory)) {
         if (Test-Path -LiteralPath $temporaryDirectory) { Remove-Item -LiteralPath $temporaryDirectory -Recurse -Force }
     }
 }

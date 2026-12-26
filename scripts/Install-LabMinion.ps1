@@ -91,7 +91,7 @@ try {
     $null = Invoke-LabMinionNative $agent @('init', '--data-dir', $DataDirectory, '--name', $DeviceName, '--bind', '0.0.0.0:48443')
     $registerInfo = New-Object Diagnostics.ProcessStartInfo
     $registerInfo.FileName = $agent
-    $registerInfo.Arguments = '--config ' + (ConvertTo-LabMinionWindowsArgument $ConfigPath) + ' --registration-key-stdin'
+    $registerInfo.Arguments = 'register --config ' + (ConvertTo-LabMinionWindowsArgument $ConfigPath) + ' --registration-key-stdin'
     $registerInfo.UseShellExecute = $false
     $registerInfo.CreateNoWindow = $true
     $registerInfo.RedirectStandardInput = $true
@@ -106,7 +106,7 @@ try {
     $stderrTask = $register.StandardError.ReadToEndAsync()
     $keyBytes = [Text.Encoding]::UTF8.GetBytes([string]$metadata.registration_key + "`n")
     $register.StandardInput.BaseStream.Write($keyBytes, 0, $keyBytes.Length)
-    $register.StandardInput.Close()
+    $register.StandardInput.BaseStream.Close()
     $register.WaitForExit()
     $stderr = $stderrTask.GetAwaiter().GetResult()
     $null = $stdoutTask.GetAwaiter().GetResult()
