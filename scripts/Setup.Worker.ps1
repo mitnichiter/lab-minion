@@ -20,7 +20,7 @@ function Read-Project {
     $path = Join-Path (Join-Path $PayloadDirectory 'supabase') 'project.json'
     $text = Get-Content -LiteralPath $path -Raw
     $script:Secrets = @([regex]::Matches($text, '"registration_key"\s*:\s*"([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
-    $config = $text | ConvertFrom-Json
+    try { $config = $text | ConvertFrom-Json } catch { throw 'Bundled fixed project configuration is not valid JSON.' }
     $uri = $null
     if (-not [Uri]::TryCreate([string]$config.url,[UriKind]::Absolute,[ref]$uri) -or $uri.Scheme -cne 'https' -or -not $uri.Host -or $uri.AbsolutePath -ne '/' -or $uri.UserInfo -or $uri.Query -or $uri.Fragment) { throw 'Fixed lab project URL is invalid.' }
     $key = [string]$config.registration_key
@@ -69,7 +69,7 @@ try {
     }
     $json = $builder.ToString()
     if ([Text.Encoding]::UTF8.GetByteCount($json) -gt $script:MaxRequestBytes) { throw 'Worker input exceeds 16 KiB.' }
-    $inputData = ConvertFrom-Json -InputObject $json
+    try { $inputData = ConvertFrom-Json -InputObject $json } catch { throw 'Setup worker received an invalid JSON request.' }
     $operation = [string]$inputData.Operation
     $project = Read-Project
     switch ($operation) {

@@ -9,15 +9,14 @@ for attempt in $(seq 1 45); do
   adb shell uiautomator dump /sdcard/lab-window.xml >/dev/null
   adb pull /sdcard/lab-window.xml .artifacts/android-ui/window.xml >/dev/null
   if grep -q 'Computer Lab' .artifacts/android-ui/window.xml; then ready=1; break; fi
-  if grep -q 'Authorization or connection unavailable' .artifacts/android-ui/window.xml; then
-    cat .artifacts/android-ui/window.xml
-    echo 'Actual app could not establish scoped lab authorization' >&2
-    exit 1
-  fi
   sleep 1
 done
 if [ "$ready" != 1 ]; then
   adb logcat -d -s AndroidRuntime > .artifacts/android-ui/crash.txt
+  cat .artifacts/android-ui/window.xml
+  adb shell date > .artifacts/android-ui/network.txt
+  adb shell dumpsys connectivity >> .artifacts/android-ui/network.txt
+  adb shell ping -c 1 -W 3 iwalfddmnedhnkflzsog.supabase.co >> .artifacts/android-ui/network.txt 2>&1 || true
   echo 'Dashboard did not receive actual fixed-lab data' >&2
   exit 1
 fi

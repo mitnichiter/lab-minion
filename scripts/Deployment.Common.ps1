@@ -244,7 +244,7 @@ function Get-LabMinionProjectMetadata {
     param([Parameter(Mandatory)][string]$PayloadDirectory)
     $metadataPath = Join-Path $PayloadDirectory 'supabase\project.json'
     if (-not (Test-Path -LiteralPath $metadataPath -PathType Leaf)) { throw 'Bundled fixed project metadata is missing.' }
-    $metadata = Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json
+    try { $metadata = Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json } catch { throw 'Bundled installer project metadata is not valid JSON.' }
     if (-not $metadata.url -or -not $metadata.registration_key -or [string]$metadata.registration_key -cnotmatch '^[A-Za-z0-9_-]{43}$') {
         throw 'Bundled fixed project metadata is invalid.'
     }
