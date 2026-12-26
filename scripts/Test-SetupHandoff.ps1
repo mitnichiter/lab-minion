@@ -26,7 +26,9 @@ function Invoke-PreviewWorker {
     # Windows PowerShell startup restores its platform ProgramFiles/ProgramData values.
     # Set fixture roots inside the child before invoking the real worker script.
     $bootstrap = '$ProgressPreference = ''SilentlyContinue''; $env:ProgramFiles = ''' + $env:ProgramFiles.Replace("'", "''") + '''; $env:ProgramData = ''' + $env:ProgramData.Replace("'", "''") + '''; & ''' + $workerPath.Replace("'", "''") + ''' -PayloadDirectory ''' + $payload.Replace("'", "''") + ''''
-    $startInfo.Arguments = '-NoLogo -NoProfile -NonInteractive -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($bootstrap))
+    $bootstrapPath = Join-Path $payload 'preview-worker-bootstrap.ps1'
+    [IO.File]::WriteAllText($bootstrapPath, $bootstrap, (New-Object Text.UTF8Encoding($true)))
+    $startInfo.Arguments = '-NoLogo -NoProfile -NonInteractive -File ' + (ConvertTo-LabMinionWindowsArgument $bootstrapPath)
     $startInfo.WorkingDirectory = $unrelatedWorkingDirectory
     $startInfo.UseShellExecute = $false; $startInfo.CreateNoWindow = $true
     $startInfo.RedirectStandardInput = $true; $startInfo.RedirectStandardOutput = $true; $startInfo.RedirectStandardError = $true
