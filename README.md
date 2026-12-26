@@ -1,6 +1,6 @@
 # Lab Minion for Windows
 
-Lab Minion helps college IT staff monitor disclosed, managed lab PCs on Windows 10/11 x64. It collects resource telemetry and supports scoped, authenticated LAN screen viewing, timed session locks, and managed-browser URL policies. This repository contains the Windows service, interactive-session helper, and Supabase backend. Android implementation is separate; see the [client API reference](docs/API.md).
+Lab Minion helps college IT staff monitor disclosed, managed lab PCs on Windows 10/11 x64. This repository contains the Rust Windows agent, graphical installer, Supabase backend, and native Android administrator app in `android/`. GitHub Actions builds the APK and Windows setup; see the [client API reference](docs/API.md) for transport and authorization.
 
 This is not remote desktop: it has no remote keyboard/mouse control, secure-desktop capture, hidden installation, or custom anti-removal mechanism. Administrator access remains the recovery and uninstall path.
 

@@ -120,23 +120,24 @@ Cloud ingestion attributes device-uploaded audit records to `device:DEVICE_UUID`
 
 ## Cloud endpoints
 
-Cloud base URL: `https://PROJECT_REF.supabase.co/functions/v1`. All routes use POST with JSON. User routes use a Supabase Auth access token in `Authorization: Bearer USER_ACCESS_TOKEN`; the Supabase gateway also uses the project's public API key as appropriate for your client SDK. Device routes use the separately issued raw device token and must not receive a user token or service role key.
+Cloud base URL: `https://PROJECT_REF.supabase.co/functions/v1`. All routes use POST with JSON. The dedicated Android app uses its separately provisioned admin-client bearer. Device routes use a per-device bearer; neither receives a service-role key. Legacy authenticated user integrations can still use Supabase Auth for user-facing RPCs and `/control-grant`.
 
-### Administrator account setup
+### Dedicated Android authorization
 
-These operations support authenticated administration clients. They are not
-part of the Windows setup GUI. Use the project's publishable client key for
-Supabase Auth and authenticated requests; it does not grant administrator
-access. An authenticated user creates the first lab with
-`minion_create_lab({p_name})`. Server-enforced lab membership and role checks
-authorize subsequent administration.
+The app has no login screen. Its privately distributed APK contains a one-use bootstrap code, injected through the GitHub Actions provisioning secret rather than committed to source. On first launch, `/admin-bootstrap` accepts `{code,instance_id,recovery_secret}` and returns `{admin_token,client_id,lab_id,lab_name}`. A second installation cannot claim a consumed code. Response-loss recovery requires the same persisted instance and independent recovery proof.
+
+Android encrypts the admin token with Android Keystore and disables app-data backup. Reinstalling after data loss requires a newly provisioned APK. Do not distribute the administrator APK to students or embed installer registration, management, or service-role credentials as administrator authority.
+
+`/admin-api` requires `Authorization: Bearer ADMIN_TOKEN` and `{action,payload}`. Supported actions are `snapshot`, `history`, `grant`, `command`, `command_status`, `policy_get`, `policy_set`, `retire`, `acknowledge_alert`, `create_fault`, `resolve_fault`, `schedule_maintenance`, and `complete_maintenance`. The server derives the lab and accountable actor from the client credential, rejects cross-lab identifiers, and audits changes. A saved policy or queued command is not proof that the Windows agent applied it.
+
+Authorized snapshots include each computer's public TLS certificate. LAN clients verify that exact certificate and its hostname before using a short-lived scoped grant; they never trust discovery alone.
 
 The following device setup routes are separate from administrator APIs:
 
 | Route | Caller/authentication | Request | Response |
 | --- | --- | --- | --- |
 | `/setup-health` | Installer registration key as bearer | `{}` | `{available,lab_id,lab_name}`; returned only when the configured lab and key are active |
-| `/register-device` | Installer registration key as bearer | `{device_id,device_name,lan_secret_base64}` | `{device_id,lab_id,device_token}` |
+| `/register-device` | Installer registration key as bearer | `{device_id,device_name,lan_secret_base64,tls_certificate_pem}` | `{device_id,lab_id,device_token}` |
 | `/device-retire` | Device's own device-token bearer | `{}` | `{retired:true}` |
 | `/control-grant` | Authenticated lab member; scopes depend on role | `{device_id,scopes,ttl_secs}`; TTL 1–3,600 | `{token,expires_at,jti}` |
 | `/ingest` | PC raw device bearer token | `{schema_version:1,latest:TelemetrySample,history:HistoryBucket[]}` | `{accepted,latest_advanced,history_accepted,server_received_at}` |
