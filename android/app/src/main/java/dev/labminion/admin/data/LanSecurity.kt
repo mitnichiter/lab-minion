@@ -39,7 +39,7 @@ internal fun registeredCertificateClient(pem: String, endpoint: dev.labminion.ad
         }
     }
     val tls = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }
-    val builder = boundedClient().newBuilder().sslSocketFactory(tls.socketFactory, trust)
+    val builder = boundedClient().newBuilder().proxy(java.net.Proxy.NO_PROXY).sslSocketFactory(tls.socketFactory, trust)
         .retryOnConnectionFailure(true).pingInterval(5, TimeUnit.SECONDS).readTimeout(12, TimeUnit.SECONDS)
     if (endpoint != null) {
         builder.followRedirects(false).followSslRedirects(false).dns(object : okhttp3.Dns {

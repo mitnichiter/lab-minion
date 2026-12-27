@@ -7,6 +7,7 @@ import java.time.Instant
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -18,6 +19,37 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LanVideoLifecycleTest {
+    @Test fun deniedTlsWebSocketUpgradeReportsHttpStatusRatherThanCertificateOrHelperFailure() = runBlocking {
+        val endpoint = LanEndpoint(TestVideoWire.DEVICE, "127.0.0.1")
+        val cert = HeldCertificate.Builder().addSubjectAlternativeName(endpoint.tlsHost).build()
+        MockWebServer().use { server ->
+            server.useHttps(HandshakeCertificates.Builder().heldCertificate(cert).build().sslSocketFactory(), false)
+            server.enqueue(MockResponse().setResponseCode(403).setBody("private-response-body"))
+            server.start()
+            val snapshot = MutableStateFlow<LabSnapshot?>(LabSnapshot("lab", "Lab", Instant.now().toString(), devices = listOf(
+                DeviceRecord(TestVideoWire.DEVICE, "PC", Instant.now().toString(), tlsCertificatePem = cert.certificatePem()),
+            )))
+            val sessions = LanSessions(
+                MutableStateFlow(true), snapshot,
+                MutableStateFlow(mapOf(TestVideoWire.DEVICE to endpoint.copy(port = server.port))),
+                MutableStateFlow(null),
+            ) { _, _ -> ControlGrant("private-screen-grant", Instant.now().plusSeconds(30).toString()) }
+            try {
+                val failure = withTimeout(5_000) {
+                    sessions.screen(TestVideoWire.DEVICE).first { it is ScreenState.Error }
+                } as ScreenState.Error
+                assertTrue(failure.message.contains("HTTP 403"))
+                assertTrue(failure.message.contains("denied"))
+                assertFalse(failure.message.contains("certificate", ignoreCase = true))
+                assertFalse(failure.message.contains("helper", ignoreCase = true))
+                assertFalse(failure.message.contains("private-response-body"))
+                assertFalse(failure.message.contains("private-screen-grant"))
+            } finally {
+                sessions.closeAll()
+            }
+        }
+    }
+
     @Test fun backgroundCancelsAuthorizedCaptureAndRetiresItsBufferedPictures() = lifecycleCase { foreground, _, _ -> foreground.value = false }
     @Test fun deviceRetirementCancelsAuthorizedCaptureAndRetiresItsBufferedPictures() = lifecycleCase { _, snapshot, _ ->
         snapshot.value = snapshot.value!!.let { state -> state.copy(devices = state.devices.map { it.copy(retiredAt = Instant.now().toString()) }) }

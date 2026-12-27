@@ -1,6 +1,11 @@
 package dev.labminion.admin.data
 
 import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.SocketAddress
+import java.net.URI
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.mockwebserver.MockResponse
@@ -55,6 +60,33 @@ class LanSecurityTest {
                     assertEquals("pinned-canonical-device", response.body!!.string())
                 }
                 assertThrows(java.net.UnknownHostException::class.java) { client.dns.lookup("unregistered.example") }
+            }
+        }
+    }
+
+    @Test fun canonicalLanTlsIgnoresInheritedProxySelector() {
+        val endpoint = dev.labminion.admin.core.LanEndpoint("2d254afa-bffa-4e5b-90ce-344850b92805", "127.0.0.1")
+        val cert = HeldCertificate.Builder().addSubjectAlternativeName(endpoint.tlsHost).build()
+        MockWebServer().use { proxy ->
+            proxy.start()
+            proxy.enqueue(MockResponse().setResponseCode(502))
+            val selector = object : ProxySelector() {
+                override fun select(uri: URI): List<Proxy> =
+                    listOf(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxy.port)))
+                override fun connectFailed(uri: URI, address: SocketAddress, failure: IOException) {}
+            }
+            withServer(cert) { server ->
+                server.enqueue(MockResponse().setBody("direct-pinned-device"))
+                val client = registeredCertificateClient(cert.certificatePem(), endpoint.copy(port = server.port))
+                    .newBuilder().proxySelector(selector).build()
+                withClient(client) {
+                    val url = server.url("/v2/screen").newBuilder().host(endpoint.tlsHost).build()
+                    it.newCall(Request.Builder().url(url).build()).execute().use { response ->
+                        assertEquals(200, response.code)
+                        assertEquals("direct-pinned-device", response.body!!.string())
+                    }
+                }
+                assertEquals(0, proxy.requestCount)
             }
         }
     }

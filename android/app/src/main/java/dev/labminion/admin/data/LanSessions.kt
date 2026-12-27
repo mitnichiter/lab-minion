@@ -173,7 +173,9 @@ internal class LanSessions(
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 synchronized(lock) { video?.close(); video = null }
-                response?.close(); close(IOException("Screen viewing disconnected. Check the PC helper, registered TLS certificate and hostname.", t))
+                val httpStatus = response?.code
+                response?.close()
+                close(classifyLanWebSocketFailure(t, httpStatus))
             }
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 synchronized(lock) { video?.close(); video = null }
