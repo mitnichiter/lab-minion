@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.view.Surface
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -28,19 +29,23 @@ class SurfaceVideoDecoder {
         var height = 0
         var pending: QueuedVideo? = null
         val inFlight = ArrayDeque<Long>(8)
+        val rendering = ConcurrentHashMap<Long, Long>()
         val info = MediaCodec.BufferInfo()
         fun releaseCodec() {
             val previous = codec
             codec = null
             if (previous != null) try { previous.stop() } finally { previous.release() }
             inFlight.clear()
+            rendering.clear()
         }
         try {
             while (!stream.metrics.value.closed) {
                 currentCoroutineContext().ensureActive()
                 if (!surface.isValid) throw IOException("The screen viewing surface is no longer available.")
                 if (codec != null && configuredGeneration != stream.generation) {
-                    releaseCodec(); pending = null
+                    codec?.flush()
+                    configuredGeneration = stream.generation
+                    inFlight.clear(); rendering.clear(); pending = null
                 }
                 if (pending == null && inFlight.size < 8) pending = stream.poll()
                 val next = pending
@@ -59,8 +64,9 @@ class SurfaceVideoDecoder {
                         }
                         val created = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
                         codec = created
-                        val renderGeneration = configuredGeneration
-                        created.setOnFrameRenderedListener({ _, _, _ -> stream.rendered(renderGeneration) }, Handler(renderThread.looper))
+                        created.setOnFrameRenderedListener({ _, pts, _ ->
+                            rendering.remove(pts)?.let { stream.rendered(it) }
+                        }, Handler(renderThread.looper))
                         created.configure(format, surface, null, 0)
                         created.start()
                     }
@@ -91,8 +97,11 @@ class SurfaceVideoDecoder {
                             val fresh = configuredGeneration == stream.generation &&
                                 inFlight.firstOrNull()?.let { System.nanoTime() - it <= VideoStream.MAX_QUEUE_AGE_NANOS } == true
                             if (inFlight.isNotEmpty()) inFlight.removeFirst()
-                            if (fresh) current.releaseOutputBuffer(outputIndex, System.nanoTime())
-                            else current.releaseOutputBuffer(outputIndex, false)
+                            if (fresh) {
+                                if (rendering.size >= 8) rendering.keys.minOrNull()?.let { rendering.remove(it) }
+                                rendering[info.presentationTimeUs] = configuredGeneration
+                                current.releaseOutputBuffer(outputIndex, System.nanoTime())
+                            } else current.releaseOutputBuffer(outputIndex, false)
                             if (!fresh) { stream.resync(); break }
                         } else if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                             val actual = current.outputFormat
