@@ -42,12 +42,14 @@ internal fun registeredCertificateClient(pem: String, endpoint: dev.labminion.ad
     val builder = boundedClient().newBuilder().sslSocketFactory(tls.socketFactory, trust)
         .pingInterval(5, TimeUnit.SECONDS).readTimeout(12, TimeUnit.SECONDS)
     if (endpoint != null) {
-        builder.followRedirects(false).followSslRedirects(false).dns { hostname ->
-            if (!hostname.equals(endpoint.tlsHost, ignoreCase = true)) throw java.net.UnknownHostException("Unregistered LAN TLS hostname")
-            endpoint.addresses().flatMap { host ->
-                try { java.net.InetAddress.getAllByName(host).toList() } catch (_: java.net.UnknownHostException) { emptyList() }
-            }.distinct().take(8).ifEmpty { throw java.net.UnknownHostException("No reachable address was discovered for this PC") }
-        }
+        builder.followRedirects(false).followSslRedirects(false).dns(object : okhttp3.Dns {
+            override fun lookup(hostname: String): List<java.net.InetAddress> {
+                if (!hostname.equals(endpoint.tlsHost, ignoreCase = true)) throw java.net.UnknownHostException("Unregistered LAN TLS hostname")
+                return endpoint.addresses().flatMap { host ->
+                    try { java.net.InetAddress.getAllByName(host).toList() } catch (_: java.net.UnknownHostException) { emptyList() }
+                }.distinct().take(8).ifEmpty { throw java.net.UnknownHostException("No reachable address was discovered for this PC") }
+            }
+        })
     }
     // OkHttp's default hostname verifier is deliberately retained on every LAN route.
     return builder.build()
