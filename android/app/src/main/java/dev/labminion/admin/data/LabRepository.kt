@@ -32,6 +32,13 @@ class LabRepository(context: Context) : AdminRepository {
     private var cacheLoaded = false
     private var polling: Job? = null
     private val sessions = LanSessions(foreground, snapshot, lan, discovery.errors, ::grant)
+    private val controls = ControlTransport(
+        scope,
+        sendLan = { command -> lanCommand(command.deviceId, command.commandId, command) },
+        sendCloud = { command -> wireJson.decodeFromJsonElement(api("command", command.cloudPayload())) },
+        readLan = { deviceId, commandId -> lanCommand(deviceId, commandId) },
+        readCloud = { commandId -> wireJson.decodeFromJsonElement(api("command_status", buildJsonObject { put("command_id", commandId) })) },
+    )
 
     override suspend fun connect() = refresh()
 
@@ -54,6 +61,8 @@ class LabRepository(context: Context) : AdminRepository {
         polling?.cancel()
         polling = null
         discovery.stop()
+        // Foreground teardown stops discovery/viewing, not the already admitted, bounded cloud persistence.
+        // Authorization rejection or device retirement explicitly cancels those deliveries instead.
     }
 
     private suspend fun initialize() = initializeMutex.withLock {
@@ -138,6 +147,7 @@ class LabRepository(context: Context) : AdminRepository {
             storage.clearGrants()
             _connection.value = ConnectionState.Error(error.message.orEmpty())
             sessions.closeAll()
+            controls.cancelAll()
             throw error
         }
     }
@@ -176,15 +186,20 @@ class LabRepository(context: Context) : AdminRepository {
 
     override suspend fun command(deviceId: String, lock: Boolean, durationSecs: Int, message: String): CommandReceipt {
         activeDevice(deviceId)
-        if (lock) { require(durationSecs in 1..300); require(message.toByteArray().size <= 1024) }
-        return wireJson.decodeFromJsonElement(api("command", buildJsonObject {
-            put("device_id", deviceId); put("kind", if (lock) "lock" else "unlock")
-            if (lock) { put("duration_secs", durationSecs); put("message", message) }
-        }))
+        return controls.dispatch(ControlCommand.create(deviceId, lock, durationSecs, message))
     }
 
-    override suspend fun commandStatus(commandId: String): CommandReceipt = wireJson.decodeFromJsonElement(
-        api("command_status", buildJsonObject { put("command_id", commandId) }))
+    override suspend fun commandStatus(commandId: String): CommandReceipt = controls.status(commandId)
+
+    private suspend fun lanCommand(deviceId: String, commandId: String, command: ControlCommand? = null): CommandReceipt {
+        val device = activeDevice(deviceId)
+        val endpoint = lan.value[deviceId] ?: throw IOException("This PC is not reachable on the LAN.")
+        val certificate = device.tlsCertificatePem ?: throw IOException("This PC has not registered its TLS certificate.")
+        val access = grant(deviceId, listOf("session:lock"))
+        activeDevice(deviceId)
+        if (authorizationRejected) throw AuthorizationUnavailable()
+        return lanControlRequest(endpoint, certificate, access, commandId, command)
+    }
 
     override suspend fun policy(deviceId: String): WebsitePolicy? {
         val value = api("policy_get", buildJsonObject { put("device_id", deviceId) })["policy"]
@@ -202,6 +217,7 @@ class LabRepository(context: Context) : AdminRepository {
         result.requireTrue("retired")
         storage.clearGrants(deviceId)
         sessions.closeAll()
+        controls.cancelAll()
         refreshMutex.withLock {
             val retired = _snapshot.value?.let { current -> current.copy(devices = current.devices.map {
                 if (it.deviceId == deviceId) it.copy(retiredAt = Instant.now().toString()) else it

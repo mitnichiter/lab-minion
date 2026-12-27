@@ -44,6 +44,38 @@ class LanSecurityTest {
         }
     }
 
+    @Test fun canonicalDeviceIdentitySurvivesAddressChangesAndTriesAlternativeRoutes() {
+        val endpoint = dev.labminion.admin.core.LanEndpoint("2d254afa-bffa-4e5b-90ce-344850b92805", "127.0.0.2", alternateHosts = listOf("127.0.0.1"))
+        val cert = HeldCertificate.Builder().addSubjectAlternativeName(endpoint.tlsHost).build()
+        withServer(cert) { server ->
+            server.enqueue(MockResponse().setBody("pinned-canonical-device"))
+            withClient(registeredCertificateClient(cert.certificatePem(), endpoint.copy(port = server.port))) { client ->
+                val url = server.url("/v2/screen").newBuilder().host(endpoint.tlsHost).build()
+                client.newCall(Request.Builder().url(url).build()).execute().use { response ->
+                    assertEquals("pinned-canonical-device", response.body!!.string())
+                }
+                assertThrows(java.net.UnknownHostException::class.java) { client.dns.lookup("unregistered.example") }
+            }
+        }
+    }
+
+    @Test fun legacyCertificateWithoutCanonicalSanRequiresPcUpdateRatherThanBypassingHostname() {
+        val endpoint = dev.labminion.admin.core.LanEndpoint("2d254afa-bffa-4e5b-90ce-344850b92805", "127.0.0.1")
+        val old = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
+        val error = assertThrows(IllegalArgumentException::class.java) { registeredCertificateClient(old.certificatePem(), endpoint) }
+        assertTrue(error.message!!.contains("Update the PC agent"))
+    }
+
+    @Test fun localSubnetPreferenceDoesNotTreatVirtualAdapterOrIpv6AsTrusted() {
+        val wifi = byteArrayOf(192.toByte(), 168.toByte(), 1, 10)
+        assertEquals(24, matchingNetworkPrefix(byteArrayOf(192.toByte(), 168.toByte(), 1, 90), wifi, 24))
+        assertEquals(0, matchingNetworkPrefix(byteArrayOf(100, 80, 1, 90), wifi, 24))
+        assertEquals(0, matchingNetworkPrefix(ByteArray(16), wifi, 24))
+        assertEquals(0, matchingNetworkPrefix(wifi, wifi, 0))
+        val v6 = ByteArray(16).apply { this[0] = 0x20; this[1] = 1 }
+        assertEquals(64, matchingNetworkPrefix(v6.copyOf().apply { this[15] = 9 }, v6, 64))
+    }
+
     @Test fun absentPublicCertificateAndPrivateKeyMaterialAreRejected() {
         assertThrows(IllegalArgumentException::class.java) { registeredCertificateClient("") }
         val cert = HeldCertificate.Builder().build()

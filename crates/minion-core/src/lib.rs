@@ -3,6 +3,7 @@ mod grant;
 mod history;
 mod models;
 mod policy;
+pub mod screen;
 
 pub use config::*;
 pub use grant::*;

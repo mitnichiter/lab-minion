@@ -3,8 +3,11 @@ use chrono::{DateTime, Utc};
 use minion_core::{AuditEvent, HistoryBucket, TelemetrySample};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use uuid::Uuid;
+
+const MAX_RETAINED_COMMANDS: i64 = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandStatus {
@@ -12,6 +15,12 @@ pub struct CommandStatus {
     pub status: String,
     pub error: Option<String>,
     pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug)]
+pub struct CommandClaim {
+    pub inserted: bool,
+    pub receipt: CommandStatus,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -60,6 +69,17 @@ impl Spool {
             CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, event_id TEXT UNIQUE NOT NULL, observed INTEGER NOT NULL, bytes INTEGER NOT NULL, body TEXT NOT NULL, uploaded INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS cloud_commands(id TEXT PRIMARY KEY, acknowledged INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS policy_versions(id TEXT PRIMARY KEY, version INTEGER NOT NULL, content_hash TEXT NOT NULL, status TEXT NOT NULL, error TEXT, attempts INTEGER NOT NULL, retry_after INTEGER NOT NULL);")?;
+        let has_identity: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('commands') WHERE name='identity')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_identity {
+            db.execute(
+                "ALTER TABLE commands ADD COLUMN identity TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
         db.execute("UPDATE commands SET status='failed',body='{}',error='Agent restarted before application confirmation; outcome unconfirmed' WHERE status='queued' AND dispatched=1",[])?;
         let mut spool = Self {
             db,
@@ -161,16 +181,25 @@ impl Spool {
         )?;
         tx.execute("UPDATE commands SET status='expired',body='{}',error='Command expired before application' WHERE status='queued' AND dispatched=0 AND expires<=?1", [now.timestamp()])?;
         tx.execute(
-            "DELETE FROM commands WHERE expires < ?1 AND id NOT IN (SELECT id FROM cloud_commands WHERE acknowledged=0)",
-            [now.timestamp() - 86400],
-        )?;
-        tx.execute(
             "DELETE FROM cloud_commands WHERE id NOT IN (SELECT id FROM commands)",
             [],
         )?;
         prune_audit(&tx, self.max_bytes / 4, self.max_age_secs, now)?;
         tx.commit()?;
         self.db.execute_batch("PRAGMA incremental_vacuum(64);")?;
+        Ok(())
+    }
+
+    pub fn authority_revoked(&self) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT coalesce((SELECT value FROM counters WHERE name='authority_revoked'),0)",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? != 0)
+    }
+
+    pub fn revoke_authority(&mut self) -> Result<()> {
+        self.db.execute("INSERT INTO counters(name,value) VALUES('authority_revoked',1) ON CONFLICT(name) DO UPDATE SET value=1", [])?;
         Ok(())
     }
 
@@ -182,24 +211,54 @@ impl Spool {
         kind: &str,
         body: &serde_json::Value,
         audit: &AuditEvent,
-    ) -> Result<()> {
-        let tx = self.db.transaction()?;
-        let retained: i64 = tx.query_row("SELECT count(*) FROM commands", [], |r| r.get(0))?;
-        if retained >= 4096 {
-            bail!("Command replay store capacity reached");
-        }
-        let changed = tx.execute("INSERT OR IGNORE INTO commands(id,expires,status,body,actor,kind) VALUES(?1,?2,'queued',?3,?4,?5)", params![id.to_string(),expires_at.timestamp(),body.to_string(),actor,kind])?;
-        if changed == 0 {
-            bail!("Command ID already used");
-        }
-        insert_audit(&tx, audit)?;
-        prune_audit(&tx, self.max_bytes / 4, self.max_age_secs, Utc::now())?;
+    ) -> Result<CommandClaim> {
+        let identity = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&serde_json::json!({
+                "device_id":audit.device_id,"actor":actor,"kind":kind,"payload":body.get("payload")
+            }))?)
+        );
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT identity FROM commands WHERE id=?1",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let inserted = if let Some(previous) = previous {
+            if previous != identity {
+                bail!("Command ID conflicts with original actor, device, action, or payload");
+            }
+            false
+        } else {
+            let retained: i64 = tx.query_row("SELECT count(*) FROM commands", [], |r| r.get(0))?;
+            if retained >= MAX_RETAINED_COMMANDS {
+                bail!("Command replay store capacity reached");
+            }
+            let expired = expires_at <= Utc::now();
+            tx.execute("INSERT INTO commands(id,expires,status,body,actor,kind,identity,error) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![id.to_string(), expires_at.timestamp(),
+                    if expired { "expired" } else { "queued" },
+                    if expired { "{}".into() } else { body.to_string() },actor,kind,identity,
+                    expired.then_some("Command expired before application")])?;
+            insert_audit(&tx, audit)?;
+            prune_audit(&tx, self.max_bytes / 4, self.max_age_secs, Utc::now())?;
+            true
+        };
         tx.commit()?;
-        Ok(())
+        Ok(CommandClaim {
+            inserted,
+            receipt: self
+                .command(id)?
+                .ok_or_else(|| anyhow::anyhow!("Command claim missing"))?,
+        })
     }
 
     pub fn next_command(&self) -> Result<Option<(String, serde_json::Value)>> {
-        let row: Option<(String,String)> = self.db.query_row("SELECT kind,body FROM commands WHERE status='queued' AND kind IN ('lock','unlock') AND expires>?1 ORDER BY rowid LIMIT 1", [Utc::now().timestamp()], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let row: Option<(String,String)> = self.db.query_row("SELECT kind,body FROM commands WHERE status='queued' AND dispatched=0 AND kind IN ('lock','unlock') AND expires>?1 ORDER BY rowid LIMIT 1", [Utc::now().timestamp()], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
         row.map(|(kind, body)| Ok((kind, serde_json::from_str(&body)?)))
             .transpose()
     }
@@ -213,11 +272,12 @@ impl Spool {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        row.map(|(mut status, error, expires, dispatched)| {
+        row.map(|(mut status, mut error, expires, dispatched)| {
             let expires_at = DateTime::from_timestamp(expires, 0)
                 .ok_or_else(|| anyhow::anyhow!("Invalid stored command timestamp"))?;
             if status == "queued" && !dispatched && expires_at <= Utc::now() {
                 status = "expired".into();
+                error = Some("Command expired before application".into());
             }
             Ok(CommandStatus {
                 command_id: id,
@@ -229,9 +289,22 @@ impl Spool {
         .transpose()
     }
 
+    pub fn command_for_actor(&self, id: Uuid, actor: &str) -> Result<Option<CommandStatus>> {
+        let matches: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM commands WHERE id=?1 AND actor=?2)",
+            params![id.to_string(), actor],
+            |r| r.get(0),
+        )?;
+        if matches {
+            self.command(id)
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn mark_dispatched(&mut self, id: Uuid) -> Result<()> {
         let changed = self.db.execute(
-            "UPDATE commands SET dispatched=1 WHERE id=?1 AND status='queued' AND expires>?2",
+            "UPDATE commands SET dispatched=1 WHERE id=?1 AND status='queued' AND dispatched=0 AND expires>?2",
             params![id.to_string(), Utc::now().timestamp()],
         )?;
         if changed == 0 {
@@ -323,11 +396,7 @@ impl Spool {
             let (id, status, error) = r?;
             Ok(CloudCommandResult {
                 command_id: Uuid::parse_str(&id)?,
-                status: if status == "expired" {
-                    "failed".into()
-                } else {
-                    status
-                },
+                status,
                 error,
             })
         })
@@ -426,3 +495,6 @@ fn prune_audit(
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

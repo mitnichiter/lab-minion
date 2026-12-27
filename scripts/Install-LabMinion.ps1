@@ -122,20 +122,36 @@ try {
     $principal = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545' -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -MultipleInstances Parallel -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     $null = Register-ScheduledTask -TaskName LabMinion.SessionHelper -TaskPath '\' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Displays the monitoring notice in each interactive user session before screen/lock readiness.'
-    $null = New-NetFirewallRule -Name LabMinion.TlsLan -DisplayName 'Lab Minion TLS (local subnet)' -Group 'Lab Minion' -Direction Inbound -Action Allow -Enabled True -Profile Domain,Private -RemoteAddress LocalSubnet -Protocol TCP -LocalPort 48443 -Program $agent
-    $null = New-NetFirewallRule -Name LabMinion.Mdns -DisplayName 'Lab Minion mDNS (local subnet)' -Group 'Lab Minion' -Direction Inbound -Action Allow -Enabled True -Profile Domain,Private -RemoteAddress LocalSubnet -Protocol UDP -LocalPort 5353 -Program $agent
+    $null = New-NetFirewallRule -Name LabMinion.TlsLan -DisplayName 'Lab Minion TLS (local subnet)' -Group 'Lab Minion' -Direction Inbound -Action Allow -Enabled True -Profile Domain,Private,Public -RemoteAddress LocalSubnet -Protocol TCP -LocalPort 48443 -Program $agent
+    $null = New-NetFirewallRule -Name LabMinion.Mdns -DisplayName 'Lab Minion mDNS (local subnet)' -Group 'Lab Minion' -Direction Inbound -Action Allow -Enabled True -Profile Domain,Private,Public -RemoteAddress LocalSubnet -Protocol UDP -LocalPort 5353 -Program $agent
     $uninstallKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\LabMinion'
     $null = New-Item -Path $uninstallKey -Force
     $uninstallCommand = '"' + $setupDestination + '" --uninstall'
     Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayName -Value 'Lab Minion'
     Set-ItemProperty -LiteralPath $uninstallKey -Name InstallLocation -Value $InstallDirectory
-    Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value '1.0.0'
+    Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value '0.2.0'
     Set-ItemProperty -LiteralPath $uninstallKey -Name UninstallString -Value $uninstallCommand
     Set-ItemProperty -LiteralPath $uninstallKey -Name NoModify -Value 1 -Type DWord
     Set-ItemProperty -LiteralPath $uninstallKey -Name NoRepair -Value 1 -Type DWord
     Set-ItemProperty -LiteralPath $uninstallKey -Name Publisher -Value 'Lab Minion'
     Start-Service -Name LabMinion
-    [pscustomobject]@{ Success = $true; Preview = $false; RecoveryArchiveDirectory = $recoveryArchive; Message = "Installed Lab Minion. Config: $ConfigPath. Local network and cloud monitoring are enabled; sign in as a standard student account to display the notice." }
+    $ownedTask = Get-ScheduledTask -TaskName LabMinion.SessionHelper -TaskPath '\' -ErrorAction Stop
+    Assert-LabMinionSessionTaskOwnership -Task $ownedTask -Desktop $desktop -ConfigPath $ConfigPath
+    $scheduler = $null; $folder = $null; $registeredTask = $null
+    try {
+        $scheduler = New-Object -ComObject 'Schedule.Service'
+        $scheduler.Connect()
+        $folder = $scheduler.GetFolder('\')
+        $registeredTask = $folder.GetTask('LabMinion.SessionHelper')
+        $helperLaunch = Start-LabMinionSessionHelper -RegisteredTask $registeredTask -SessionId ([Diagnostics.Process]::GetCurrentProcess().SessionId) -Desktop $desktop
+    } catch {
+        throw "Automatic standard-user helper launch failed. Inspect LabMinion.SessionHelper in Task Scheduler and sign out/back in to retry its normal logon trigger; do not run the helper elevated or bypass the notice. Screen viewing and input pause are not ready. Detail: $($_.Exception.Message)"
+    } finally {
+        foreach ($com in @($registeredTask, $folder, $scheduler)) {
+            if ($null -ne $com -and [Runtime.InteropServices.Marshal]::IsComObject($com)) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($com) }
+        }
+    }
+    [pscustomobject]@{ Success = $true; Preview = $false; RecoveryArchiveDirectory = $recoveryArchive; HelperLaunch = $helperLaunch; Message = "Installed Lab Minion. Config: $ConfigPath. Helper state: $($helperLaunch.State). The monitoring notice must be acknowledged by the interactive user before screen viewing or input pause becomes ready." }
 } catch {
     Write-Warning "Installation did not complete. Protected app files remain at $InstallDirectory and $DataDirectory for owned-resource cleanup."
     throw

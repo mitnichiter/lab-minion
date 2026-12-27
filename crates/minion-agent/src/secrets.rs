@@ -70,12 +70,14 @@ pub fn initialize(data_dir: &Path, name: &str, bind: &str, local_only: bool) -> 
     }
     restrict_acl(&data_dir, true)?;
     let host = hostname::get()?.to_string_lossy().into_owned();
+    let device_id = uuid::Uuid::new_v4();
     let mut sans = vec![
         "localhost".to_string(),
         "127.0.0.1".to_string(),
         "::1".to_string(),
         host.clone(),
         format!("{host}.local"),
+        format!("{device_id}.labminion.local"),
     ];
     if let Ok(interfaces) = local_ip_address::list_afinet_netifas() {
         for (_, address) in interfaces {
@@ -105,7 +107,7 @@ pub fn initialize(data_dir: &Path, name: &str, bind: &str, local_only: bool) -> 
         })?,
     )?;
     let config = AgentConfig {
-        device_id: uuid::Uuid::new_v4(), lab_id: None, device_name: name.into(), bind_address: bind.into(),
+        device_id, lab_id: None, device_name: name.into(), bind_address: bind.into(),
         sample_interval_secs:2, upload_interval_secs:15, history_interval_secs:60,
         spool_max_bytes:50*1024*1024, spool_max_age_secs:86400,
         tls_cert_path:data_dir.join("tls-cert.pem"), tls_key_path:data_dir.join("tls-key.pem"), data_dir,

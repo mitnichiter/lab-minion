@@ -12,6 +12,15 @@ use uuid::Uuid;
 
 pub const MAX_UPLOAD_BYTES: usize = 1024 * 1024;
 
+#[derive(Debug)]
+pub(crate) struct CloudRejection(pub u16);
+impl std::fmt::Display for CloudRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Cloud endpoint rejected request (HTTP {})", self.0)
+    }
+}
+impl std::error::Error for CloudRejection {}
+
 #[derive(Clone)]
 pub struct CloudClient {
     pub(crate) client: reqwest::Client,
@@ -63,10 +72,7 @@ impl CloudClient {
             .await
             .context("Cloud request failed")?;
         if !response.status().is_success() {
-            bail!(
-                "Cloud endpoint rejected request (HTTP {})",
-                response.status().as_u16()
-            );
+            return Err(CloudRejection(response.status().as_u16()).into());
         }
         Ok(response)
     }

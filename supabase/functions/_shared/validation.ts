@@ -107,7 +107,7 @@ export function validateGrant(value: unknown): { device_id: string; scopes: stri
 }
 export function validateSync(value: unknown, now = Date.now()): ObjectValue {
   const v = object(value, ["schema_version", "audit", "command_results"]);
-  if (v.schema_version !== 1) throw new InvalidInput("Unsupported schema");
+  if (v.schema_version !== 1 && v.schema_version !== 2) throw new InvalidInput("Unsupported schema");
   for (const value of array(v.audit, 100)) {
     const e = object(value, ["event_id", "device_id", "actor", "action", "occurred_at", "command_id", "outcome", "details"]);
     uuid(e.event_id); uuid(e.device_id); text(e.actor, 200); text(e.action, 100); text(e.outcome, 100);
@@ -116,7 +116,7 @@ export function validateSync(value: unknown, now = Date.now()): ObjectValue {
   }
   for (const value of array(v.command_results, 100)) {
     const r = object(value, ["command_id", "status", "error"]); uuid(r.command_id);
-    if (r.status !== "applied" && r.status !== "failed") throw new InvalidInput("Invalid result status");
+    if (r.status !== "applied" && r.status !== "failed" && r.status !== "expired") throw new InvalidInput("Invalid result status");
     if (r.error !== null) text(r.error, 2000, 0);
   }
   return v;

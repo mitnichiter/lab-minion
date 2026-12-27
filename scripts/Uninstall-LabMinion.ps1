@@ -37,8 +37,7 @@ $expectedServiceCommand = '"' + $agent + '" service --config "' + $configPath + 
 if ($service -and $service.PathName -cne $expectedServiceCommand) { throw 'LabMinion service image does not match this installation; refusing to remove it.' }
 $task = Get-ScheduledTask -TaskName LabMinion.SessionHelper -TaskPath '\' -ErrorAction SilentlyContinue
 if ($task) {
-    $actions = @($task.Actions)
-    if ($actions.Count -ne 1 -or $actions[0].Execute -cne $desktop -or $actions[0].Arguments -cne ('run --config "' + $configPath + '"')) { throw 'Session helper task does not match this installation; refusing to remove it.' }
+    Assert-LabMinionSessionTaskOwnership -Task $task -Desktop $desktop -ConfigPath $configPath
 }
 $firewallNames = @($manifest.firewall_names)
 if ($firewallNames.Count -ne 2 -or @($firewallNames | Where-Object { $_ -cnotin @('LabMinion.TlsLan', 'LabMinion.Mdns') }).Count -gt 0 -or @($firewallNames | Select-Object -Unique).Count -ne 2) { throw 'Unexpected firewall rules in the installation manifest.' }

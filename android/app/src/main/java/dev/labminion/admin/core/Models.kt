@@ -84,10 +84,14 @@ sealed interface ConnectionState {
     data class Error(val message: String) : ConnectionState
     data class Offline(val message: String) : ConnectionState
 }
-data class LanEndpoint(val deviceId: String, val host: String, val port: Int = 48443)
+/** host and alternateHosts are routes only; TLS identity never comes from an NSD advertisement. */
+data class LanEndpoint(val deviceId: String, val host: String, val port: Int = 48443, val alternateHosts: List<String> = emptyList()) {
+    val tlsHost: String get() = "${java.util.UUID.fromString(deviceId)}.labminion.local"
+    fun addresses(): List<String> = (listOf(host) + alternateHosts).distinct().take(8)
+}
 sealed interface ScreenState {
     data object Connecting : ScreenState
     data class Unavailable(val message: String) : ScreenState
-    data class Frame(val jpeg: ByteArray, val receivedAtMillis: Long) : ScreenState
+    data class Stream(val video: dev.labminion.admin.video.VideoStream) : ScreenState
     data class Error(val message: String) : ScreenState
 }

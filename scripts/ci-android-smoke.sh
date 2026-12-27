@@ -1,45 +1,96 @@
 #!/usr/bin/env bash
 set -euo pipefail
-mkdir -p .artifacts/android-ui
-adb install -r android/app/build/outputs/apk/debug/app-debug.apk
-adb logcat -c
-adb shell am start -W -n dev.labminion.admin/.MainActivity
-ready=0
-for attempt in $(seq 1 45); do
-  adb shell uiautomator dump /sdcard/lab-window.xml >/dev/null
-  adb pull /sdcard/lab-window.xml .artifacts/android-ui/window.xml >/dev/null
-  if grep -q 'Computer Lab' .artifacts/android-ui/window.xml; then ready=1; break; fi
-  sleep 1
-done
-if [ "$ready" != 1 ]; then
-  adb logcat -d -s AndroidRuntime > .artifacts/android-ui/crash.txt
-  cat .artifacts/android-ui/window.xml
-  adb shell date > .artifacts/android-ui/network.txt
-  adb shell dumpsys connectivity >> .artifacts/android-ui/network.txt
-  adb shell ping -c 1 -W 3 iwalfddmnedhnkflzsog.supabase.co >> .artifacts/android-ui/network.txt 2>&1 || true
-  echo 'Dashboard did not receive actual fixed-lab data' >&2
+if [[ "${GITHUB_ACTIONS:-}" != true || "${RUNNER_ENVIRONMENT:-}" != github-hosted ]]; then
+  echo 'Android UI smoke is restricted to disposable GitHub-hosted runners.' >&2
   exit 1
 fi
-adb exec-out screencap -p > .artifacts/android-ui/overview.png
-for tab in Devices Alerts More; do
-  coordinates=$(python3 - "$tab" <<'PY'
-import re,sys,xml.etree.ElementTree as E
-root=E.parse('.artifacts/android-ui/window.xml').getroot()
-items=[n for n in root.iter('node') if n.attrib.get('text')==sys.argv[1]]
-if not items: raise SystemExit('Missing actual navigation label: '+sys.argv[1])
-node=max(items,key=lambda n:int(re.findall(r'\d+',n.attrib['bounds'])[1]))
-a,b,c,d=map(int,re.findall(r'\d+',node.attrib['bounds']))
-print((a+c)//2,(b+d)//2)
+mkdir -p .artifacts/android-ui
+
+dump_window() {
+  adb shell uiautomator dump /sdcard/lab-window.xml >/dev/null &&
+    adb pull /sdcard/lab-window.xml .artifacts/android-ui/window.xml >/dev/null
+}
+
+failure_evidence() {
+  adb logcat -d -s AndroidRuntime > .artifacts/android-ui/crash.txt || true
+  adb exec-out screencap -p > .artifacts/android-ui/failure.png || true
+  adb shell dumpsys connectivity > .artifacts/android-ui/network.txt || true
+}
+trap failure_evidence ERR
+
+wait_for_text() {
+  local expected="$1"
+  for attempt in $(seq 1 45); do
+    if dump_window && grep -Fq "$expected" .artifacts/android-ui/window.xml; then return; fi
+    sleep 1
+  done
+  echo "Required actual app surface did not appear: $expected" >&2
+  return 1
+}
+
+wait_for_cloud_dashboard() {
+  for attempt in $(seq 1 45); do
+    if dump_window && grep -Fq 'Computer Lab' .artifacts/android-ui/window.xml &&
+        ! grep -Eq 'Cloud error:|Offline:|Connecting to cloud|Cached readings are not live|Authorization or connection unavailable' .artifacts/android-ui/window.xml; then
+      return
+    fi
+    sleep 1
+  done
+  echo 'The actual fixed-lab dashboard did not establish live cloud authorization.' >&2
+  return 1
+}
+
+tap_label() {
+  local coordinates
+  coordinates=$(python3 - "$1" <<'PY'
+import re
+import sys
+import xml.etree.ElementTree as E
+root = E.parse('.artifacts/android-ui/window.xml').getroot()
+items = [node for node in root.iter('node') if node.attrib.get('text') == sys.argv[1]]
+if not items:
+    raise SystemExit('Missing actual navigation label: ' + sys.argv[1])
+node = max(items, key=lambda item: int(re.findall(r'\d+', item.attrib['bounds'])[1]))
+a, b, c, d = map(int, re.findall(r'\d+', node.attrib['bounds']))
+print((a + c) // 2, (b + d) // 2)
 PY
 )
   adb shell input tap $coordinates
-  adb shell uiautomator dump /sdcard/lab-window.xml >/dev/null
-  adb pull /sdcard/lab-window.xml .artifacts/android-ui/window.xml >/dev/null
+}
+
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+adb logcat -c
+adb shell am start -W -n dev.labminion.admin/.MainActivity
+wait_for_cloud_dashboard
+adb exec-out screencap -p > .artifacts/android-ui/overview.png
+for destination in 'Devices|Search computers' 'Alerts|Include resolved' 'More|Lab work desk'; do
+  tab="${destination%%|*}"
+  tap_label "$tab"
+  wait_for_text "${destination#*|}"
   adb exec-out screencap -p > ".artifacts/android-ui/${tab,,}.png"
 done
+for destination in 'Repairs|Repair history' 'Audit|audit events' 'Connection|LAN discovery'; do
+  tab="${destination%%|*}"
+  tap_label "$tab"
+  wait_for_text "${destination#*|}"
+  adb exec-out screencap -p > ".artifacts/android-ui/${tab,,}.png"
+done
+tap_label 'Overview'
+wait_for_cloud_dashboard
+
+# The release update must retain the authorization created by the one-use QA code.
+# A different signer fails adb install; cleared app data cannot redeem the code twice.
+adb shell am force-stop dev.labminion.admin
+adb install -r android/app/build/outputs/apk/release/app-release.apk
+adb shell am start -W -n dev.labminion.admin/.MainActivity
+wait_for_cloud_dashboard
+adb exec-out screencap -p > .artifacts/android-ui/release-update.png
+adb shell input keyevent KEYCODE_HOME
+adb shell am start -W -n dev.labminion.admin/.MainActivity
+wait_for_cloud_dashboard
 adb logcat -d -s AndroidRuntime > .artifacts/android-ui/crash.txt
 if grep -q 'FATAL EXCEPTION' .artifacts/android-ui/crash.txt; then
-  cat .artifacts/android-ui/crash.txt
+  echo 'Android runtime crashed during real UI smoke.' >&2
   exit 1
 fi
-echo 'UI PASS: real no-login authorization, dashboard, devices, alerts, and work screens'
+echo 'UI PASS: actual cloud authorization and navigation, signed release in-place update retaining credentials, foreground resume.'

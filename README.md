@@ -4,7 +4,9 @@ Lab Minion helps college IT staff monitor disclosed, managed lab PCs on Windows 
 
 This is not remote desktop: it has no remote keyboard/mouse control, secure-desktop capture, hidden installation, or custom anti-removal mechanism. Administrator access remains the recovery and uninstall path.
 
-The target platform is Windows 10/11 x64; Windows 10 runtime compatibility requires validation on your managed image before rollout. The installed service starts at boot independently of student sign-in. Screen and lock readiness require the separate signed-in helper and its acknowledged notice.
+The target platform is Windows 10/11 x64; validate Windows 10 runtime compatibility on your managed image before rollout. The installed service starts at boot independently of student sign-in. Setup starts the background session helper for an available signed-in session and registers automatic startup at future sign-ins. The helper has no console window, but it displays the monitoring notice; screen viewing and input pause require acknowledgment in the active user's session.
+
+Authorized screen viewing uses a LAN-only H.264 video stream with Android Surface rendering. The target is up to 1920 × 1080 at 60 frames per second (fps), not a guaranteed frame rate. Actual throughput depends on the PC's encoder, display, network, and phone. Lab Minion does not capture or stream audio.
 
 ## Build the Android admin APK
 
@@ -23,11 +25,14 @@ bootstrap. The app does not use an administrator login; treat the APK as a
 credential, distribute it only to the authorized administrator, and do not
 publish or reuse it as a general client build.
 
-This initial APK is debug-signed, not a production release. The optional
-**Android UI smoke** workflow runs its emulator entirely on GitHub and requires
-a fresh, separate `LABMINION_QA_PROVISIONING_JSON` secret with the same fields.
-Never use the administrator phone's bootstrap code for emulator tests. Revoke
-the test client and remove its secret after the run.
+The v0.2.0 APK uses a persistent private release-signing key configured through
+GitHub Actions secrets. Keep that key for subsequent updates. Replacing the
+earlier ephemeral-debug-signed APK requires a one-time uninstall and fresh
+provisioning; see [Migrate the Android administrator app](docs/DEPLOYMENT.md#migrate-the-android-administrator-app-to-v02).
+The optional **Android UI smoke** workflow runs its emulator entirely on
+GitHub and requires a fresh, separate `LABMINION_QA_PROVISIONING_JSON` secret
+with the same fields. Never use the administrator phone's bootstrap code for
+emulator tests. Revoke the test client and remove its secret after the run.
 
 ## Build without deploying
 
@@ -85,7 +90,7 @@ For a finite local integration check, run the safe harness in PowerShell 7:
 pwsh -File .\scripts\smoke-windows.ps1
 ```
 
-This starts and cleans up a temporary loopback console agent, uses an exact certificate pin for HTTPS/WSS, checks authentication and scopes, receives telemetry, verifies short-lived WebSocket grants close after expiry, captures one authorized desktop JPEG, shows timed nonblocking previews, and produces a read-only browser-policy plan. It does not install services/tasks, open firewall rules, apply browser policy, or block input. It stores artifacts under `.artifacts` and deletes the temporary device credentials in cleanup. Run it only in an authorized interactive desktop; it is not an unattended deployment check. Actual notice acknowledgment and screen-helper readiness need a separate real-user check.
+This finite harness uses a temporary loopback console agent and exact certificate pinning to exercise authorized client behavior. It cleans up its temporary device credentials and stores artifacts under `.artifacts`. It does not install services/tasks, open firewall rules, apply browser policy, or pause input. Run it only in an authorized interactive desktop; it is not an unattended deployment check. Notice acknowledgment, automatic helper startup, and standard-user input pause need a separate approved real-user check.
 
 ## Cloud project
 
@@ -102,14 +107,14 @@ $bin = '.\target\x86_64-pc-windows-msvc\release'
 & "$bin\minion-agent.exe" run --config "$PWD\.local\minion\config.toml"
 ```
 
-In the signed-in Windows user's console, start the visible session helper:
+For this uninstalled development configuration only, start the session helper manually in the signed-in Windows user's console:
 
 ```powershell
 & '.\target\x86_64-pc-windows-msvc\release\minion-desktop.exe' run `
   --config "$PWD\.local\minion\config.toml"
 ```
 
-Acknowledge the monitoring notice in that session. Without a connected, acknowledged helper, the service must not be treated as ready for screen viewing or input lock. The service itself runs in session 0 and cannot capture an interactive desktop.
+Acknowledge the monitoring notice in that session. The helper runs without a console window; this does not hide the notice. Without a connected, acknowledged helper, the service is not ready for screen viewing or input pause. The service itself runs in session 0 and cannot capture an interactive desktop. Installed PCs start the helper automatically; they don't require this manual development command.
 
 Check health or collect finite real telemetry without installing anything:
 
@@ -131,8 +136,6 @@ For visual inspection without restricting input, use these explicit commands:
   preview-overlay --seconds 3
 ```
 
-An explicit `capture --output PATH` command captures the signed-in desktop independently of deployment notice acknowledgment. Use it only with authorization. It is not an installation or background readiness check.
-
 ## Deploy a managed PC
 
 For the standard graphical workflow, run the self-contained
@@ -152,16 +155,20 @@ fixed project metadata. `-WhatIf` is read-only:
   -SetupExecutable 'D:\LabMinion-Setup.exe' -WhatIf
 ```
 
-The installer always binds to `0.0.0.0:48443` and starts mDNS. Firewall rules
-are limited to Domain and Private profiles and `LocalSubnet`. It copies the
-setup executable into Program Files for Apps & features removal. The packager
-does not include that full executable inside its own ZIP payload.
+The installer always binds to `0.0.0.0:48443` and starts mDNS. App-specific
+inbound firewall rules permit TCP 48443 and UDP 5353 on Domain, Private, and
+Public profiles, restricted to `LocalSubnet`. Public here means the Windows
+network profile, not Internet access or a screen relay. Setup doesn't change
+the PC's network category or open unrelated applications or ports. It copies
+the setup executable into Program Files for Apps & features removal.
 
 The installer protects ProgramData credentials, registers the `LabMinion`
-service, and registers a logon task for the built-in Users group. Standard
-student accounts receive the notice in their own session at the next sign-in.
-The installer never starts the helper as SYSTEM or as the installing
-administrator on a student's desktop.
+service, and registers a logon task for the built-in Users group. It also
+activates the helper for an available signed-in session. Standard student
+accounts receive the notice in their own session, including at future
+sign-ins. The helper runs with that user's limited privileges, not as SYSTEM
+or as the installing administrator. Administrators can inspect and manage the
+service and task through normal Windows tools.
 
 ## Authorize an operator
 
@@ -185,9 +192,11 @@ A public certificate is not a grant. The Users-readable helper token is only a l
 
 Telemetry includes CPU, memory, disk capacity, per-interface transfer rates, uptime, and up to 30 process names with resource use in each latest sample. Separate persisted process-start/process-exit audit events compare the full sampled process inventory using PID and process start time, not just the top 30. An initial `process.inventory` event records the baseline count. With the default two-second sampling, a process that starts and exits entirely between snapshots can be missed; an event is not an automatic misconduct finding. Collection does not include process command lines, passwords, or file contents. CPU/network rates can be unavailable until successive samples exist. Temperature data is not inferred when unavailable.
 
-Screen frames are transient, on-demand JPEGs for authenticated viewers after the interactive notice is acknowledged. After that logon notice, authorized views have no per-view prompt or active-view indicator. A locked workstation, sign-in screen, disconnected session, or secure desktop can make capture unavailable. Health exposes `session_connected` and `notice_acknowledged`; confirm both before viewing. Only one helper session is active at a time; this is not a multi-session RDS monitoring solution.
+Screen video is transient and on demand for authenticated foreground viewers after the interactive notice is acknowledged. The v2 stream carries H.264 video, not JPEG screenshots, and has no audio. Its 1080p/60 fps target is not a measured or guaranteed result. After the sign-in notice, authorized views have no per-view prompt or active-view indicator. A locked workstation, sign-in screen, disconnected session, or secure desktop can make capture unavailable. Health exposes `session_connected` and `notice_acknowledged`; confirm both before viewing. Only one helper session is active at a time; this is not a multi-session RDS monitoring solution.
 
-Input locks are explicit, audited, and bounded to at most 300 seconds. Windows can deny actual `BlockInput` restriction in the helper's execution context; a standard-user helper is not a guarantee of successful restriction, and blanket elevation is not the deployment model. Ctrl+Alt+Delete and administrator recovery remain available. An overlay alone is not proof that Windows permitted input restriction. The safe smoke harness only previews the overlay and does not validate actual input blocking.
+Input pause uses a disclosed timed overlay and keyboard/mouse hooks in the standard user's interactive session; it doesn't require the privileged Windows `BlockInput` API or automatic elevation. A pause lasts 1–300 seconds. Ctrl+Alt+Delete and administrator recovery remain available. Release, timeout, disconnection, secure-desktop changes, or helper shutdown remove the restriction. An overlay or queued receipt alone isn't proof that the pause was applied.
+
+For each pause or release, Android sends LAN and cloud requests concurrently with one shared command ID. The PC applies that identity at most once, including after a restart; duplicate delivery doesn't extend a pause. LAN-only or cloud-only delivery can succeed, but a queued cloud receipt isn't an applied result. Inspect the terminal command receipt rather than assuming both routes succeeded.
 
 Website blocking uses machine-managed Microsoft Edge and Google Chrome URLBlocklist/URLAllowlist policy. It is not a network firewall or DNS filter; Firefox, other browsers, VPNs, and non-browser traffic are not covered. Only the documented URL filter subset is accepted. Existing conflicting IT policy causes an error rather than silent replacement. Browser policy refresh or restart can be required before enforcement.
 

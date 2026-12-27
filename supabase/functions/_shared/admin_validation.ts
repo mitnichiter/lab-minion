@@ -5,7 +5,7 @@ export type AdminAction =
   | { action: "snapshot"; payload: Record<string, never> }
   | { action: "history"; payload: { device_id: string; range_hours: 1 | 6 | 24 } }
   | { action: "grant"; payload: { device_id: string; scopes: string[]; ttl_secs: number } }
-  | { action: "command"; payload: { device_id: string; kind: "lock" | "unlock"; duration_secs: number | null; message: string | null } }
+  | { action: "command"; payload: { command_id?: string; device_id: string; kind: "lock" | "unlock"; duration_secs: number | null; message: string | null } }
   | { action: "command_status"; payload: { command_id: string } }
   | { action: "policy_get" | "retire"; payload: { device_id: string } }
   | { action: "policy_set"; payload: { device_id: string; policy: WebsitePolicy } }
@@ -55,13 +55,20 @@ export function validateAdminAction(value: unknown): AdminAction {
       const value = envelope.payload;
       if (!value || typeof value !== "object" || Array.isArray(value)) throw new InvalidInput("Expected command");
       const v = value as Record<string, unknown>;
-      if (Object.keys(v).some((k) => !["device_id", "kind", "duration_secs", "message"].includes(k))) throw new InvalidInput("Unknown command field");
+      if (Object.keys(v).some((k) => !["command_id", "device_id", "kind", "duration_secs", "message"].includes(k))) throw new InvalidInput("Unknown command field");
+      const identity = Object.hasOwn(v, "command_id") ? { command_id: uuid(v.command_id) } : {};
+      if (identity.command_id === "00000000-0000-0000-0000-000000000000") throw new InvalidInput("Invalid command ID");
       if (v.kind !== "lock" && v.kind !== "unlock") throw new InvalidInput("Invalid command kind");
       if (v.kind === "unlock") {
         if (v.duration_secs != null || v.message != null) throw new InvalidInput("Unlock takes no payload");
-        return { action, payload: { device_id: uuid(v.device_id), kind: "unlock", duration_secs: null, message: null } };
+        return { action, payload: { ...identity, device_id: uuid(v.device_id), kind: "unlock", duration_secs: null, message: null } };
       }
-      return { action, payload: { device_id: uuid(v.device_id), kind: "lock", duration_secs: uint(v.duration_secs, 300, 1), message: text(v.message, 500) } };
+      const message = text(v.message, 1024);
+      let characters = 0;
+      for (const _ of message) characters++;
+      if (/[\p{Cc}\p{Cs}]/u.test(message) || !/[^\p{White_Space}]/u.test(message) ||
+          characters > 500 || new TextEncoder().encode(message).length > 1024) throw new InvalidInput("Invalid lock message");
+      return { action, payload: { ...identity, device_id: uuid(v.device_id), kind: "lock", duration_secs: uint(v.duration_secs, 300, 1), message } };
     }
     case "command_status": { const v = p(["command_id"]); return { action, payload: { command_id: uuid(v.command_id) } }; }
     case "policy_get": case "retire": { const v = p(["device_id"]); return { action, payload: { device_id: uuid(v.device_id) } }; }

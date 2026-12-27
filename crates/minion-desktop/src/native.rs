@@ -1,7 +1,6 @@
-use crate::{CapturedFrame, LockStatus};
+use crate::LockStatus;
 use anyhow::{bail, ensure, Context, Result};
 use chrono::Utc;
-use image::{codecs::jpeg::JpegEncoder, ExtendedColorType};
 use std::{
     cell::{Cell, RefCell},
     mem::{size_of, size_of_val, zeroed},
@@ -18,7 +17,9 @@ use windows_sys::Win32::{
         LibraryLoader::GetModuleHandleW, RemoteDesktop::ProcessIdToSessionId,
         StationsAndDesktops::*, Threading::GetCurrentProcessId,
     },
-    UI::{Controls::SetScrollInfo, Input::KeyboardAndMouse::BlockInput, WindowsAndMessaging::*},
+    UI::{
+        Controls::SetScrollInfo, Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging::*,
+    },
 };
 
 fn wide(text: &str) -> Vec<u16> {
@@ -166,154 +167,6 @@ fn interactive_desktop() -> Result<InputDesktop> {
     Ok(desktop)
 }
 
-struct ScreenDc(HDC);
-impl Drop for ScreenDc {
-    fn drop(&mut self) {
-        unsafe {
-            ReleaseDC(null_mut(), self.0);
-        }
-    }
-}
-struct MemoryDc(HDC);
-impl Drop for MemoryDc {
-    fn drop(&mut self) {
-        unsafe {
-            DeleteDC(self.0);
-        }
-    }
-}
-struct Bitmap(HBITMAP);
-impl Drop for Bitmap {
-    fn drop(&mut self) {
-        unsafe {
-            DeleteObject(self.0);
-        }
-    }
-}
-struct Selection {
-    dc: HDC,
-    previous: HGDIOBJ,
-}
-impl Drop for Selection {
-    fn drop(&mut self) {
-        unsafe {
-            SelectObject(self.dc, self.previous);
-        }
-    }
-}
-
-pub fn capture_jpeg(max_width: u32, quality: u8) -> Result<CapturedFrame> {
-    ensure!((1..=4096).contains(&max_width), "max_width must be 1..4096");
-    ensure!((1..=100).contains(&quality), "JPEG quality must be 1..100");
-    let _desktop = interactive_desktop()?;
-    let _dpi = DpiContext::physical_pixels()?;
-    let x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-    let y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-    let source_width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
-    let source_height = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
-    ensure!(
-        source_width > 0 && source_height > 0,
-        "desktop has no active display"
-    );
-    let ratio = (max_width as f64 / source_width as f64)
-        .min(4096.0 / source_height as f64)
-        .min(1.0);
-    let width = (source_width as f64 * ratio).floor().max(1.0) as u32;
-    let height = (source_height as f64 * ratio).floor().max(1.0) as u32;
-    let screen = ScreenDc(unsafe { GetDC(null_mut()) });
-    ensure!(!screen.0.is_null(), "{}", win_error("GetDC"));
-    let memory = MemoryDc(unsafe { CreateCompatibleDC(screen.0) });
-    ensure!(!memory.0.is_null(), "{}", win_error("CreateCompatibleDC"));
-    let bitmap = Bitmap(unsafe { CreateCompatibleBitmap(screen.0, width as i32, height as i32) });
-    ensure!(
-        !bitmap.0.is_null(),
-        "{}",
-        win_error("CreateCompatibleBitmap")
-    );
-    let previous = unsafe { SelectObject(memory.0, bitmap.0) };
-    ensure!(
-        !previous.is_null() && previous as isize != -1,
-        "{}",
-        win_error("SelectObject")
-    );
-    let selected = Selection {
-        dc: memory.0,
-        previous,
-    };
-    unsafe {
-        SetStretchBltMode(memory.0, HALFTONE);
-        SetBrushOrgEx(memory.0, 0, 0, null_mut());
-    }
-    let copied = unsafe {
-        StretchBlt(
-            memory.0,
-            0,
-            0,
-            width as i32,
-            height as i32,
-            screen.0,
-            x,
-            y,
-            source_width,
-            source_height,
-            SRCCOPY | CAPTUREBLT,
-        )
-    };
-    ensure!(copied != 0, "{}", win_error("StretchBlt"));
-    let captured_at = Utc::now();
-    drop(selected);
-    let mut info: BITMAPINFO = unsafe { zeroed() };
-    info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-    info.bmiHeader.biWidth = width as i32;
-    info.bmiHeader.biHeight = -(height as i32);
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    let mut pixels = vec![0u8; width as usize * height as usize * 4];
-    let rows = unsafe {
-        GetDIBits(
-            memory.0,
-            bitmap.0,
-            0,
-            height,
-            pixels.as_mut_ptr().cast(),
-            &mut info,
-            DIB_RGB_COLORS,
-        )
-    };
-    ensure!(rows == height as i32, "{}", win_error("GetDIBits"));
-    // Compact BGRA to RGB in place, avoiding a second full-size pixel allocation.
-    let count = width as usize * height as usize;
-    for i in 0..count {
-        let blue = pixels[i * 4];
-        let green = pixels[i * 4 + 1];
-        let red = pixels[i * 4 + 2];
-        pixels[i * 3] = red;
-        pixels[i * 3 + 1] = green;
-        pixels[i * 3 + 2] = blue;
-    }
-    pixels.truncate(count * 3);
-    let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg, quality).encode(
-        &pixels,
-        width,
-        height,
-        ExtendedColorType::Rgb8,
-    )?;
-    ensure!(
-        jpeg.len() <= 2 * 1024 * 1024,
-        "captured JPEG exceeds 2 MiB; request a smaller width/quality"
-    );
-    // A secure desktop may have appeared while GDI was capturing; never deliver that frame.
-    let _still_interactive = interactive_desktop()?;
-    Ok(CapturedFrame {
-        width,
-        height,
-        captured_at,
-        jpeg,
-    })
-}
-
 pub fn show_notice(text: &str, version: &str) -> Result<bool> {
     let _desktop = interactive_desktop()?;
     let _dpi = DpiContext::physical_pixels()?;
@@ -337,6 +190,26 @@ pub fn show_notice(text: &str, version: &str) -> Result<bool> {
     };
     ensure!(result != 0, "{}", win_error("MessageBoxW"));
     Ok(result == IDOK)
+}
+
+struct ScreenDc(HDC);
+impl Drop for ScreenDc {
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseDC(null_mut(), self.0);
+        }
+    }
+}
+struct Selection {
+    dc: HDC,
+    previous: HGDIOBJ,
+}
+impl Drop for Selection {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.previous);
+        }
+    }
 }
 
 struct UiFont(HFONT);
@@ -711,6 +584,11 @@ unsafe extern "system" fn window_proc(
             }
             0
         }
+        WM_QUERYENDSESSION => 1,
+        WM_ENDSESSION if wparam != 0 => {
+            PostQuitMessage(0);
+            0
+        }
         WM_CLOSE => {
             let content = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowContent;
             if !content.is_null() && (*content).preview {
@@ -736,15 +614,163 @@ impl Drop for NativeWindow {
         }
     }
 }
-struct InputRestriction(bool);
-impl InputRestriction {
+trait HookBackend {
+    type Handle: Copy;
+    fn install(&self, keyboard: bool) -> Result<Self::Handle>;
+    fn uninstall(&self, handle: Self::Handle) -> Result<()>;
+}
+
+struct HookPair<B: HookBackend> {
+    backend: B,
+    keyboard: Option<B::Handle>,
+    mouse: Option<B::Handle>,
+}
+impl<B: HookBackend> HookPair<B> {
+    fn install(backend: B) -> Result<Self> {
+        let mut hooks = Self {
+            backend,
+            keyboard: None,
+            mouse: None,
+        };
+        hooks.keyboard = Some(hooks.backend.install(true)?);
+        hooks.mouse = Some(hooks.backend.install(false)?);
+        Ok(hooks)
+    }
     fn release(&mut self) -> Result<()> {
-        if self.0 {
-            let ok = unsafe { BlockInput(0) };
-            self.0 = false;
-            ensure!(ok != 0, "{}", win_error("BlockInput(FALSE)"));
-        }
+        let mouse = self
+            .mouse
+            .take()
+            .map(|h| self.backend.uninstall(h))
+            .transpose();
+        let keyboard = self
+            .keyboard
+            .take()
+            .map(|h| self.backend.uninstall(h))
+            .transpose();
+        mouse?;
+        keyboard?;
         Ok(())
+    }
+}
+impl<B: HookBackend> Drop for HookPair<B> {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+struct WindowsHooks;
+impl HookBackend for WindowsHooks {
+    type Handle = HHOOK;
+    fn install(&self, keyboard: bool) -> Result<HHOOK> {
+        let hook = unsafe {
+            SetWindowsHookExW(
+                if keyboard {
+                    WH_KEYBOARD_LL
+                } else {
+                    WH_MOUSE_LL
+                },
+                if keyboard {
+                    Some(keyboard_hook)
+                } else {
+                    Some(mouse_hook)
+                },
+                GetModuleHandleW(null()),
+                0,
+            )
+        };
+        ensure!(
+            !hook.is_null(),
+            "{}",
+            win_error("installing standard-user input hook")
+        );
+        Ok(hook)
+    }
+    fn uninstall(&self, hook: HHOOK) -> Result<()> {
+        ensure!(
+            unsafe { UnhookWindowsHookEx(hook) } != 0,
+            "{}",
+            win_error("removing input hook")
+        );
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, Default)]
+struct HookState {
+    deadline: Option<Instant>,
+    control: bool,
+    alt: bool,
+    shift: bool,
+}
+impl HookState {
+    fn active(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() < deadline)
+    }
+    fn block_key(&mut self, key: u32, down: bool) -> bool {
+        if !self.active() {
+            return false;
+        }
+        match key {
+            0x11 | 0xa2 | 0xa3 => {
+                self.control = down;
+                false
+            }
+            0x12 | 0xa4 | 0xa5 => {
+                self.alt = down;
+                false
+            }
+            0x10 | 0xa0 | 0xa1 => {
+                self.shift = down;
+                false
+            }
+            // Never suppress the OS recovery shortcuts or their key-up events.
+            0x2e if self.control && self.alt => false,
+            0x1b if self.control && self.shift => false,
+            _ => true,
+        }
+    }
+}
+thread_local! { static HOOK_STATE: Cell<HookState> = Cell::new(HookState::default()); }
+unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && lparam != 0 {
+        let event = &*(lparam as *const KBDLLHOOKSTRUCT);
+        let blocked = HOOK_STATE.with(|state| {
+            let mut value = state.get();
+            let blocked = value.block_key(
+                event.vkCode,
+                wparam == WM_KEYDOWN as usize || wparam == WM_SYSKEYDOWN as usize,
+            );
+            state.set(value);
+            blocked
+        });
+        if blocked {
+            return 1;
+        }
+    }
+    CallNextHookEx(null_mut(), code, wparam, lparam)
+}
+unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && HOOK_STATE.with(|state| state.get().active()) {
+        return 1;
+    }
+    CallNextHookEx(null_mut(), code, wparam, lparam)
+}
+struct InputRestriction(HookPair<WindowsHooks>);
+impl InputRestriction {
+    fn install(deadline: Instant) -> Result<Self> {
+        let hooks = HookPair::install(WindowsHooks)?;
+        HOOK_STATE.with(|state| {
+            state.set(HookState {
+                deadline: Some(deadline),
+                control: unsafe { GetAsyncKeyState(0x11) } < 0,
+                alt: unsafe { GetAsyncKeyState(0x12) } < 0,
+                shift: unsafe { GetAsyncKeyState(0x10) } < 0,
+            })
+        });
+        Ok(Self(hooks))
+    }
+    fn release(&mut self) -> Result<()> {
+        HOOK_STATE.with(|state| state.set(HookState::default()));
+        self.0.release()
     }
 }
 impl Drop for InputRestriction {
@@ -1006,15 +1032,9 @@ fn lock_thread(
         matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty)),
         "input restriction startup was cancelled"
     );
-    let ok = unsafe { BlockInput(1) };
-    ensure!(
-        ok != 0,
-        "{}; no input restriction was applied",
-        win_error("Windows denied the requested input restriction")
-    );
     let state_cleanup = LockStateCleanup;
-    let mut restriction = InputRestriction(true);
     let deadline = Instant::now() + Duration::from_secs(seconds as u64);
+    let mut restriction = InputRestriction::install(deadline)?;
     {
         let mut state = runtime().lock().unwrap_or_else(|p| p.into_inner());
         state.status = LockStatus {
@@ -1031,6 +1051,7 @@ fn lock_thread(
         match receive.try_recv() {
             Ok(UiCommand::Unlock(reply)) => {
                 let outcome = restriction.release().map_err(|error| error.to_string());
+                drop(_window);
                 drop(state_cleanup);
                 let _ = reply.send(outcome);
                 return Ok(());
@@ -1058,7 +1079,7 @@ pub fn unlock_interaction() -> Result<()> {
     if let Some(stop) = stop {
         let (reply, receive) = mpsc::sync_channel(1);
         if stop.send(UiCommand::Unlock(reply)).is_err() {
-            ensure!(!lock_status().locked, "input restriction thread is unavailable; Windows must release its thread-owned input block");
+            ensure!(!lock_status().locked, "input restriction thread is unavailable; its hooks are released when Windows terminates that thread");
             return Ok(());
         }
         receive
@@ -1067,4 +1088,82 @@ pub fn unlock_interaction() -> Result<()> {
             .map_err(anyhow::Error::msg)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+    use std::rc::Rc;
+
+    struct TestHooks {
+        active: Rc<Cell<u8>>,
+        fail_mouse: bool,
+    }
+    impl HookBackend for TestHooks {
+        type Handle = u8;
+        fn install(&self, keyboard: bool) -> Result<u8> {
+            if !keyboard && self.fail_mouse {
+                bail!("mouse hook denied");
+            }
+            let handle = if keyboard { 1 } else { 2 };
+            self.active.set(self.active.get() | handle);
+            Ok(handle)
+        }
+        fn uninstall(&self, handle: u8) -> Result<()> {
+            self.active.set(self.active.get() & !handle);
+            Ok(())
+        }
+    }
+    #[test]
+    fn partial_installation_rolls_back_keyboard_hook() {
+        let active = Rc::new(Cell::new(0));
+        assert!(HookPair::install(TestHooks {
+            active: active.clone(),
+            fail_mouse: true
+        })
+        .is_err());
+        assert_eq!(active.get(), 0);
+    }
+    #[test]
+    fn release_and_drop_remove_both_hooks() {
+        let active = Rc::new(Cell::new(0));
+        let mut hooks = HookPair::install(TestHooks {
+            active: active.clone(),
+            fail_mouse: false,
+        })
+        .unwrap();
+        assert_eq!(active.get(), 3);
+        hooks.release().unwrap();
+        assert_eq!(active.get(), 0);
+        drop(hooks);
+        assert_eq!(active.get(), 0);
+    }
+    #[test]
+    fn scope_exit_releases_successfully_installed_hooks() {
+        let active = Rc::new(Cell::new(0));
+        {
+            let _hooks = HookPair::install(TestHooks {
+                active: active.clone(),
+                fail_mouse: false,
+            })
+            .unwrap();
+            assert_eq!(active.get(), 3);
+        }
+        assert_eq!(active.get(), 0);
+    }
+    #[test]
+    fn deadline_and_recovery_shortcuts_never_suppress_recovery() {
+        let mut state = HookState {
+            deadline: Some(Instant::now() + Duration::from_secs(2)),
+            ..Default::default()
+        };
+        assert!(state.block_key(0x41, true));
+        assert!(!state.block_key(0x11, true));
+        assert!(!state.block_key(0x12, true));
+        assert!(!state.block_key(0x2e, true));
+        assert!(!state.block_key(0x10, true));
+        assert!(!state.block_key(0x1b, true));
+        state.deadline = Some(Instant::now() - Duration::from_millis(1));
+        assert!(!state.block_key(0x41, true));
+    }
 }

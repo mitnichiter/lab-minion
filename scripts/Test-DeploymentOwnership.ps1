@@ -20,7 +20,7 @@ function New-OwnershipFixture {
     return @{
         RuleName = $RuleName
         ExpectedProgram = 'C:\Program Files\Lab Minion\minion-agent.exe'
-        Rule = [pscustomobject]@{ Name = $RuleName; Group = 'Lab Minion'; Direction = 'Inbound'; Action = 'Allow'; Profile = 'Domain, Private' }
+        Rule = [pscustomobject]@{ Name = $RuleName; Group = 'Lab Minion'; Direction = 'Inbound'; Action = 'Allow'; Profile = 'Domain, Private, Public' }
         Applications = [pscustomobject]@{ Program = 'C:\Program Files\Lab Minion\minion-agent.exe' }
         Ports = [pscustomobject]@{ LocalPort = $(if ($tls) { '48443' } else { '5353' }); Protocol = $(if ($tls) { 'TCP' } else { 'UDP' }) }
         Addresses = [pscustomobject]@{ RemoteAddress = 'LocalSubnet' }
@@ -48,6 +48,13 @@ $accepted = @(
     @{ Name = 'textual numeric profile flags'; Change = { param($f) $f.Rule.Profile = '3' } },
     @{ Name = 'profile name array'; Change = { param($f) $f.Rule.Profile = @('Private', 'Domain') } },
     @{ Name = 'profile flag array'; Change = { param($f) $f.Rule.Profile = @(1, 2) } },
+    @{ Name = 'current reordered profiles'; Change = { param($f) $f.Rule.Profile = 'Public,Private,Domain' } },
+    @{ Name = 'current typed flags'; Change = { param($f) $f.Rule.Profile = [OwnershipTestProfile]7 } },
+    @{ Name = 'current numeric flags'; Change = { param($f) $f.Rule.Profile = 7 } },
+    @{ Name = 'current textual numeric flags'; Change = { param($f) $f.Rule.Profile = '7' } },
+    @{ Name = 'current profile array'; Change = { param($f) $f.Rule.Profile = @('Domain', 'Private', 'Public') } },
+    @{ Name = 'current flag array'; Change = { param($f) $f.Rule.Profile = @(1, 2, 4) } },
+    @{ Name = 'legacy profile text'; Change = { param($f) $f.Rule.Profile = 'Domain,Private' } },
     @{ Name = 'numeric TCP protocol'; Change = { param($f) $f.Ports.Protocol = 6 } },
     @{ Name = 'single-element filter properties'; Change = { param($f) $f.Applications.Program = @($f.ExpectedProgram); $f.Ports.LocalPort = @('48443'); $f.Ports.Protocol = @('TCP'); $f.Addresses.RemoteAddress = @('LocalSubnet') } },
     @{ Name = 'single-element rule properties'; Change = { param($f) $f.Rule.Name = @('LabMinion.TlsLan'); $f.Rule.Group = @('Lab Minion'); $f.Rule.Direction = @('Inbound'); $f.Rule.Action = @('Allow') } },
@@ -73,13 +80,15 @@ $rejected = @(
     @{ Name = 'all remote addresses'; Change = { param($f) $f.Addresses.RemoteAddress = 'Any' } },
     @{ Name = 'specific remote address'; Change = { param($f) $f.Addresses.RemoteAddress = '192.168.1.1' } },
     @{ Name = 'remote subnet'; Change = { param($f) $f.Addresses.RemoteAddress = '192.168.1.0/24' } },
-    @{ Name = 'public profile added'; Change = { param($f) $f.Rule.Profile = 'Domain, Private, Public' } },
-    @{ Name = 'public profile flags'; Change = { param($f) $f.Rule.Profile = [OwnershipTestProfile]7 } },
-    @{ Name = 'public profile numeric'; Change = { param($f) $f.Rule.Profile = 7 } },
     @{ Name = 'public profile only'; Change = { param($f) $f.Rule.Profile = 'Public' } },
     @{ Name = 'any profile'; Change = { param($f) $f.Rule.Profile = 'Any' } },
     @{ Name = 'zero profile'; Change = { param($f) $f.Rule.Profile = 0 } },
     @{ Name = 'unknown profile flags'; Change = { param($f) $f.Rule.Profile = 11 } },
+    @{ Name = 'domain and public only'; Change = { param($f) $f.Rule.Profile = 5 } },
+    @{ Name = 'private and public only'; Change = { param($f) $f.Rule.Profile = 6 } },
+    @{ Name = 'all numeric profiles wildcard'; Change = { param($f) $f.Rule.Profile = 2147483647 } },
+    @{ Name = 'duplicate combined profiles'; Change = { param($f) $f.Rule.Profile = @(3, 4, 1) } },
+    @{ Name = 'unknown profile name'; Change = { param($f) $f.Rule.Profile = 'Domain,Private,Work' } },
     @{ Name = 'negative profile flags'; Change = { param($f) $f.Rule.Profile = -1 } },
     @{ Name = 'missing private profile'; Change = { param($f) $f.Rule.Profile = 'Domain' } },
     @{ Name = 'missing domain profile'; Change = { param($f) $f.Rule.Profile = 'Private' } },
@@ -129,3 +138,50 @@ $fixture.Ports.LocalPort = '5353'
 $fixture.Ports.Protocol = 'TCP'
 Assert-OwnershipResult $fixture $false 'mDNS with TCP protocol'
 Write-Output 'Deployment firewall ownership regressions passed.'
+
+function New-SessionTaskFixture {
+    return [pscustomobject]@{
+        TaskName = 'LabMinion.SessionHelper'; TaskPath = '\'
+        Actions = @([pscustomobject]@{ Execute = 'C:\Program Files\Lab Minion\minion-desktop.exe'; Arguments = 'run --config "C:\ProgramData\LabMinion\config.toml"'; WorkingDirectory = 'C:\Program Files\Lab Minion' })
+        Principal = [pscustomobject]@{ GroupId = 'S-1-5-32-545'; RunLevel = 'Limited'; LogonType = 'Group' }
+        Triggers = @([pscustomobject]@{ CimClass = [pscustomobject]@{ CimClassName = 'MSFT_TaskLogonTrigger' }; Enabled = $true; UserId = '' })
+        Settings = [pscustomobject]@{ Enabled = $true; MultipleInstances = 'Parallel'; ExecutionTimeLimit = 'PT0S'; RestartCount = 3; RestartInterval = 'PT1M'; DisallowStartIfOnBatteries = $false; StopIfGoingOnBatteries = $false }
+    }
+}
+$builtinUsersAccount = (New-Object Security.Principal.SecurityIdentifier('S-1-5-32-545')).Translate([Security.Principal.NTAccount]).Value
+$builtinUsersName = $builtinUsersAccount.Substring($builtinUsersAccount.LastIndexOf('\') + 1)
+$builtinAdministratorsAccount = (New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')).Translate([Security.Principal.NTAccount]).Value
+$taskCases = @(
+    @{ Name = 'limited group logon with bounded recovery'; Owned = $true; Change = {} },
+    @{ Name = 'numeric task scheduler enums'; Owned = $true; Change = { param($t) $t.Principal.RunLevel = 0; $t.Principal.LogonType = 4; $t.Settings.MultipleInstances = 0 } },
+    @{ Name = 'localized qualified built-in Users provider name'; Owned = $true; Change = { param($t) $t.Principal.GroupId = $builtinUsersAccount } },
+    @{ Name = 'localized unqualified Users provider name'; Owned = $true; Change = { param($t) $t.Principal.GroupId = $builtinUsersName } },
+    @{ Name = 'resolved unrelated built-in group'; Owned = $false; Change = { param($t) $t.Principal.GroupId = $builtinAdministratorsAccount } },
+    @{ Name = 'malformed principal SID'; Owned = $false; Change = { param($t) $t.Principal.GroupId = 'S-1-invalid' } },
+    @{ Name = 'elevated helper'; Owned = $false; Change = { param($t) $t.Principal.RunLevel = 'Highest' } },
+    @{ Name = 'system principal'; Owned = $false; Change = { param($t) $t.Principal.GroupId = 'S-1-5-18' } },
+    @{ Name = 'service logon'; Owned = $false; Change = { param($t) $t.Principal.LogonType = 'ServiceAccount' } },
+    @{ Name = 'changed helper'; Owned = $false; Change = { param($t) $t.Actions[0].Execute += '.other.exe' } },
+    @{ Name = 'notice bypass'; Owned = $false; Change = { param($t) $t.Actions[0].Arguments += ' --acknowledged' } },
+    @{ Name = 'changed working directory'; Owned = $false; Change = { param($t) $t.Actions[0].WorkingDirectory = 'C:\Other' } },
+    @{ Name = 'extra action'; Owned = $false; Change = { param($t) $t.Actions += $t.Actions[0] } },
+    @{ Name = 'disabled logon trigger'; Owned = $false; Change = { param($t) $t.Triggers[0].Enabled = $false } },
+    @{ Name = 'single-user trigger'; Owned = $false; Change = { param($t) $t.Triggers[0].UserId = 'OtherUser' } },
+    @{ Name = 'startup trigger'; Owned = $false; Change = { param($t) $t.Triggers[0].CimClass.CimClassName = 'MSFT_TaskBootTrigger' } },
+    @{ Name = 'disabled task'; Owned = $false; Change = { param($t) $t.Settings.Enabled = $false } },
+    @{ Name = 'missing recovery'; Owned = $false; Change = { param($t) $t.Settings.RestartCount = 0 } },
+    @{ Name = 'excessive recovery'; Owned = $false; Change = { param($t) $t.Settings.RestartCount = 999 } },
+    @{ Name = 'tight recovery loop'; Owned = $false; Change = { param($t) $t.Settings.RestartInterval = 'PT1S' } },
+    @{ Name = 'single session only'; Owned = $false; Change = { param($t) $t.Settings.MultipleInstances = 'IgnoreNew' } },
+    @{ Name = 'unexpected time limit'; Owned = $false; Change = { param($t) $t.Settings.ExecutionTimeLimit = 'PT1H' } },
+    @{ Name = 'battery termination'; Owned = $false; Change = { param($t) $t.Settings.StopIfGoingOnBatteries = $true } }
+)
+foreach ($case in $taskCases) {
+    $fixture = New-SessionTaskFixture
+    & $case.Change $fixture
+    $owned = $true
+    try { Assert-LabMinionSessionTaskOwnership -Task $fixture -Desktop 'C:\Program Files\Lab Minion\minion-desktop.exe' -ConfigPath 'C:\ProgramData\LabMinion\config.toml' }
+    catch { $owned = $false }
+    if ($owned -ne $case.Owned) { throw "Session task ownership regression failed: $($case.Name)" }
+}
+Write-Output 'Deployment task ownership regressions passed.'

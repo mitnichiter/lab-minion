@@ -60,8 +60,12 @@ The GUI is the normal setup path:
 4. Approve the Windows administrator prompt.
 
 The wizard doesn't expose account, lab, cloud/local, LAN, or port choices.
-Installation binds to `0.0.0.0:48443` and starts mDNS. Firewall rules permit
-only Domain and Private profiles on `LocalSubnet`.
+Installation binds to `0.0.0.0:48443` and starts mDNS. App-specific inbound
+firewall rules permit TCP 48443 and UDP 5353 on Domain, Private, and Public
+profiles, restricted to `LocalSubnet`. Setup doesn't change the PC's network
+category or open ports for unrelated applications. Public is a Windows
+network profile, not Internet screen access or a relay. The phone must be on
+the same reachable lab network; cloud telemetry/control doesn't relay video.
 
 For advanced IT automation, use the PowerShell installer with the loose release
 files, fixed `supabase/project.json`, and the complete self-contained setup
@@ -110,7 +114,7 @@ The installed resources use these identities:
 | Resource | Identity or permission |
 | --- | --- |
 | `LabMinion` service | LocalSystem; automatic startup; SCM restart delays 5, 15, and 60 seconds, reset after 24 hours |
-| `LabMinion.SessionHelper` task | Built-in Users group SID `S-1-5-32-545`, limited privileges, any-user logon trigger |
+| `LabMinion.SessionHelper` task | Built-in Users group SID `S-1-5-32-545`, limited privileges, any-user logon trigger; setup also activates the helper for an available signed-in session |
 | Program Files installation | SYSTEM/Administrators full control; Users read/execute, not write |
 | ProgramData directory | SYSTEM/Administrators full control inherited by private children; Users directory traversal only |
 | `config.toml`, `tls-cert.pem`, `helper-token.json` | SYSTEM/Administrators full control; Users read only |
@@ -120,9 +124,23 @@ The helper token contains only a random credential for loopback session IPC. It 
 
 ## Confirm operational readiness
 
-After installation, sign out and sign in as a standard student account. The scheduled helper displays the monitoring notice in that user's interactive session. Acknowledge it there. Do not launch the helper as SYSTEM, enable service interaction with the desktop, or substitute an administrator acknowledgment for the student's session.
+Setup starts the helper for an available signed-in interactive session and
+registers automatic startup at future sign-ins. You don't need to open a
+terminal or manually start it on an installed PC. The helper runs without a
+console window; the monitoring notice remains visible and must be acknowledged
+in that user's session. Don't launch it as SYSTEM, enable service interaction
+with the desktop, or substitute an administrator acknowledgment for a
+student's session.
 
-The service starts automatically at boot even before anyone signs in. Standard users cannot stop it through the normal Windows service permissions. The helper is a standard-user process, not a tamper-proof component: a student can terminate their own helper. Its task requests restart on failure after one minute, up to three attempts, and the logon trigger starts it on a subsequent sign-in. Don't equate this bounded recovery with uninterrupted screen availability; use health readiness instead.
+Confirm the notice and readiness in the active standard student account,
+then confirm automatic startup at its next sign-in. The service starts at
+boot before anyone signs in. Standard users cannot stop it through normal
+Windows service permissions. The helper is a standard-user process, not a
+tamper-proof component: a student can terminate their own helper. Its task
+requests bounded restart after failure, and the logon trigger starts it at
+subsequent sign-ins. Use health readiness rather than assuming uninterrupted
+screen availability. Administrators retain normal control of the service,
+scheduled task, and uninstaller.
 
 From the elevated IT console, check the installed service and its TLS health endpoint:
 
@@ -135,7 +153,121 @@ Get-ScheduledTask -TaskName 'LabMinion.SessionHelper' -TaskPath '\'
 
 Confirm the service is running, `session_connected` and `notice_acknowledged` are true for an active user, and authenticated requests use the intended scopes. After a failed installation, inspect the actual error rather than assuming the service exists. The protected ownership manifest remains for cleanup; run the matching uninstaller with the same data directory.
 
-If the helper is unavailable, inspect the task result in Task Scheduler and the user's notice window. The helper starts at sign-in, not merely when an administrator installs the package. Session switching can invalidate the previous helper. Unauthenticated health alone does not authorize or prove screen capture.
+If the helper is unavailable, inspect the task result in Task Scheduler and
+the active user's notice window. No signed-in user means no interactive
+helper. Session switching can invalidate the previous helper. Don't treat a
+console window's absence as a failure or launch a second helper to bypass
+notice acknowledgment. Unauthenticated health alone doesn't authorize or
+prove screen capture.
+
+For helper startup or runtime failures, inspect
+`%LOCALAPPDATA%\LabMinion\diagnostics\helper.log` in the affected user's
+profile. Diagnostics are bounded and rotate one previous 64 KiB log. The
+helper's lack of a console window doesn't remove the monitoring notice or
+administrator access to diagnostics.
+
+## Verify screen viewing and input pause
+
+Use the authorized administrator phone on the same reachable lab network.
+Open the PC's viewer only after its helper is connected and the notice is
+acknowledged. The v2 H.264 stream decodes to an Android Surface and has no
+audio. Its target is up to 1920 × 1080 at 60 fps, not a guaranteed result.
+Evaluate actual frame rate and encoder mode on your managed PC/phone
+combination; display resolution, encoder availability, network conditions,
+and phone decoding affect throughput. There is no JPEG fallback or Internet
+video relay. Leaving the viewer or losing authorization stops viewing.
+
+During an approved supervised check, request a short input pause and inspect
+the terminal receipt. The standard-user helper uses a visible timed overlay
+and keyboard/mouse hooks, not privileged `BlockInput`; don't elevate the
+student helper to work around the earlier `BlockInput` OS error. A queued
+receipt or overlay alone isn't proof of application. Test release and timeout
+with an administrator present. Pauses are limited to 1–300 seconds and release
+on disconnection, secure-desktop switch, or helper shutdown. Ctrl+Alt+Delete
+and administrator recovery remain available.
+
+Android sends each pause/release over LAN and cloud concurrently with the
+same command ID. A single reachable route can deliver the action. Exact
+duplicates, including a later cloud arrival or replay after restart, return
+the recorded result without extending a pause. Distinguish `queued` from
+terminal `applied`, `failed`, or `expired` results. Don't repeat an uncertain
+action with a different ID to simulate a retry; check its existing receipt.
+
+For a finite encoder check without saving desktop contents, run the
+authorized QA benchmark in the signed-in user's session:
+
+```powershell
+& "$env:ProgramFiles\Lab Minion\minion-desktop.exe" video-benchmark `
+  --report 'NEW_JSON_PATH'
+```
+
+Replace `NEW_JSON_PATH` with a new JSON report path. The benchmark uses its own
+generated-motion window for one second and reports actual dimensions, frame
+rate, latency, and encoder mode. It doesn't stream audio or save screen
+contents. A benchmark result isn't a guarantee of end-to-end LAN performance.
+
+To check real standard-user hook application and automatic release, run this
+only during an approved supervised check:
+
+```powershell
+& "$env:ProgramFiles\Lab Minion\minion-desktop.exe" input-smoke `
+  --seconds 1 --report 'NEW_JSON_PATH'
+```
+
+Use a different new JSON report path. This command performs a real visible
+one-second input pause, not an overlay preview; `--seconds` accepts only `1`
+or `2`. Confirm `applied` and `released` in the report, and inspect
+`input_method` and `elapsed_ms`. Keep an administrator present and preserve
+the normal secure-attention recovery path.
+
+## Migrate the Android administrator app to v0.2
+
+The v0.2 administrator APK uses a persistent private release-signing key.
+Earlier APKs used an ephemeral debug key, so Android may reject an in-place
+update because the certificates differ. Keep the release key and its
+passwords in protected GitHub Actions secrets for subsequent updates; don't
+commit them or generate a replacement key for each build.
+
+Before replacing the app, arrange fresh, separate one-use provisioning for
+the administrator phone and any hosted QA run. Use the existing
+`LABMINION_ADMIN_PROVISIONING_JSON` and `LABMINION_QA_PROVISIONING_JSON`
+secrets with nonempty `base_url`, `public_key`, and `bootstrap_code` fields.
+Obtain these values from the authorized provisioning process; don't reuse a
+consumed bootstrap code or the administrator phone's code for QA.
+
+Configure the stable signer through these repository secrets before building:
+
+| Secret | Value |
+| --- | --- |
+| `LABMINION_ANDROID_KEYSTORE_BASE64` | Base64-encoded private release keystore |
+| `LABMINION_ANDROID_STORE_PASSWORD` | Keystore password |
+| `LABMINION_ANDROID_KEY_ALIAS` | Signing-key alias |
+| `LABMINION_ANDROID_KEY_PASSWORD` | Signing-key password |
+
+Both hosted debug/QA and release builds use this same stable private signer.
+Version `0.2.0` uses Android version code `2`. Keep the key and passwords
+private and retain a protected backup; replacing the key breaks normal
+in-place updates.
+
+1. Download the v0.2 APK from the authorized **Android admin APK** workflow's
+   `LabMinion-Admin-APK` artifact.
+2. Uninstall the earlier ephemeral-debug-signed administrator app from the
+   dedicated phone. Its signing certificate differs from the stable v0.2
+   certificate. Uninstalling deletes the local administrator token;
+   backup/restore isn't a recovery method.
+3. Install the privately delivered v0.2 APK containing the phone's fresh
+   one-use provisioning.
+4. Open the app on the authorized phone and confirm bootstrap succeeds and
+   the expected lab snapshot loads.
+5. Retire the superseded administrator client through the authorized backend
+   process, and revoke hosted QA clients after their runs.
+
+Changing Android signing doesn't change managed-PC identity or delete cloud
+history. Use matching Windows and Android releases for v2 video; an older
+agent doesn't provide the v2 stream. Keep the stable signing key for later
+in-place Android updates. Returning to a differently signed APK also requires
+uninstall and fresh provisioning; an old consumed bootstrap isn't a rollback
+credential.
 
 ## Apply and restore browser policy
 

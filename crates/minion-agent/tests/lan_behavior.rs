@@ -185,8 +185,8 @@ async fn helper_requires_loopback_and_notice_then_commands_remain_queued_until_r
     .await;
     assert_eq!(reply["capture_requested"], false);
     let token = grant(Scope::SessionLock);
-    let envelope = lock_envelope();
-    let body = serde_json::to_value(&envelope).unwrap();
+    let rejected = lock_envelope();
+    let body = serde_json::to_value(&rejected).unwrap();
     assert_eq!(
         request(
             state.clone(),
@@ -198,7 +198,7 @@ async fn helper_requires_loopback_and_notice_then_commands_remain_queued_until_r
         )
         .await
         .status(),
-        StatusCode::CONFLICT
+        StatusCode::OK
     );
     assert_eq!(
         request(
@@ -213,6 +213,19 @@ async fn helper_requires_loopback_and_notice_then_commands_remain_queued_until_r
         .status(),
         StatusCode::OK
     );
+    assert_eq!(
+        state
+            .spool
+            .lock()
+            .unwrap()
+            .command(rejected.command_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        "failed"
+    );
+    let envelope = lock_envelope();
+    let body = serde_json::to_value(&envelope).unwrap();
     let response = request(
         state.clone(),
         Method::POST,
@@ -235,7 +248,7 @@ async fn helper_requires_loopback_and_notice_then_commands_remain_queued_until_r
         )
         .await
         .status(),
-        StatusCode::CONFLICT
+        StatusCode::ACCEPTED
     );
     let reply = json_body(
         request(

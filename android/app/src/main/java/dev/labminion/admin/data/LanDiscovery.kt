@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.StateFlow
 internal class LanDiscovery(context: Context, private val registered: (String) -> Boolean) {
     private val manager = context.getSystemService(Context.NSD_SERVICE) as NsdManager
     private val handler = Handler(Looper.getMainLooper())
+    private val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
     private val _endpoints = MutableStateFlow<Map<String, LanEndpoint>>(emptyMap())
     val endpoints: StateFlow<Map<String, LanEndpoint>> = _endpoints
     private val _errors = MutableStateFlow<String?>(null)
@@ -92,8 +93,11 @@ internal class LanDiscovery(context: Context, private val registered: (String) -
     }
 
     private fun publish() {
-        _endpoints.value = discovered.values.filter { registered(it.deviceId) }.associateBy { it.deviceId } +
-            manual.filterKeys { registered(it) }
+        _endpoints.value = discovered.values.filter { registered(it.deviceId) }.groupBy { it.deviceId }.mapValues { (_, routes) ->
+            val first = routes.first()
+            val hosts = routes.filter { it.port == first.port }.flatMap { it.addresses() }.distinct().take(8)
+            first.copy(host = hosts.first(), alternateHosts = hosts.drop(1))
+        } + manual.filterKeys { registered(it) }
     }
 
     private fun resolveNext(current: Int) {
@@ -115,9 +119,15 @@ internal class LanDiscovery(context: Context, private val registered: (String) -
                 activeResolver = null
                 resolving = false
                 val id = service.attributes["device_id"]?.toString(Charsets.UTF_8)
-                val host = service.host?.hostAddress
-                if (resolvingName == info.serviceName && id != null && registered(id) && host != null && service.port in 1..65535) {
-                    discovered[info.serviceName] = LanEndpoint(id, host, service.port)
+                val local = connectivity.getLinkProperties(connectivity.activeNetwork)?.linkAddresses.orEmpty()
+                val addresses = if (android.os.Build.VERSION.SDK_INT >= 34) service.hostAddresses else listOfNotNull(service.host)
+                val hosts = addresses.sortedByDescending { address ->
+                    local.maxOfOrNull { link -> matchingNetworkPrefix(address.address, link.address.address, link.prefixLength) } ?: 0
+                }.mapNotNull { it.hostAddress }.distinct().take(8)
+                if (resolvingName == info.serviceName && id != null && registered(id) && hosts.isNotEmpty() && service.port in 1..65535) {
+                    val previous = discovered[info.serviceName]?.takeIf { it.deviceId == id && it.port == service.port }?.addresses().orEmpty()
+                    val routes = (hosts + previous).distinct().take(8)
+                    discovered[info.serviceName] = LanEndpoint(id, routes.first(), service.port, routes.drop(1))
                     publish()
                 }
                 resolveNext(current)
@@ -154,4 +164,14 @@ internal class LanDiscovery(context: Context, private val registered: (String) -
             try { manager.stopServiceResolution(resolver) } catch (_: IllegalArgumentException) { /* Already completed. */ }
         }
     }
+}
+
+/** Route preference only, never an authorization or certificate decision. */
+internal fun matchingNetworkPrefix(address: ByteArray, local: ByteArray, prefixLength: Int): Int {
+    if (address.size != local.size || prefixLength !in 1..(address.size * 8)) return 0
+    for (bit in 0 until prefixLength) {
+        val mask = 1 shl (7 - bit % 8)
+        if ((address[bit / 8].toInt() and mask) != (local[bit / 8].toInt() and mask)) return 0
+    }
+    return prefixLength
 }

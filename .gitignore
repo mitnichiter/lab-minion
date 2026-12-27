@@ -20,6 +20,8 @@
 **/*.key
 **/*.pfx
 **/*.p12
+**/*.jks
+**/*.keystore
 **/*.sqlite
 **/*.sqlite-shm
 **/*.sqlite-wal
@@ -38,5 +40,6 @@
 *.webp
 !.gitkeep
 /android/.gradle/
+/android/.kotlin/
 /android/local.properties
 **/build/

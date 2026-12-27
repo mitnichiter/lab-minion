@@ -194,10 +194,13 @@ impl LockCommand {
     pub fn validate(&self) -> Result<(), CoreError> {
         if self.duration_secs == 0
             || self.duration_secs > crate::MAX_LOCK_SECS
-            || self.message.len() > 2048
+            || self.message.len() > 1024
+            || self.message.trim().is_empty()
+            || self.message.chars().count() > 500
+            || self.message.chars().any(char::is_control)
         {
             return Err(CoreError::Command(
-                "lock duration must be 1–300 seconds and message at most 2048 bytes".into(),
+                "lock duration must be 1–300 seconds; message must be nonblank, control-free, and at most 500 characters / 1024 UTF-8 bytes".into(),
             ));
         }
         Ok(())
@@ -263,15 +266,47 @@ mod tests {
     fn rejects_unbounded_or_empty_lock_duration() {
         assert!(LockCommand {
             duration_secs: 0,
-            message: String::new()
+            message: "Pause".into()
         }
         .validate()
         .is_err());
         assert!(LockCommand {
             duration_secs: 301,
-            message: String::new()
+            message: "Pause".into()
         }
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn lock_message_rules_match_both_control_transports_without_normalizing() {
+        for message in ["", "   ", "\t", "Line\nbreak", "Pause\u{7f}"] {
+            assert!(LockCommand {
+                duration_secs: 1,
+                message: message.into()
+            }
+            .validate()
+            .is_err());
+        }
+        for message in ["a".repeat(501), "界".repeat(342)] {
+            assert!(LockCommand {
+                duration_secs: 1,
+                message
+            }
+            .validate()
+            .is_err());
+        }
+        for message in [
+            "a".repeat(500),
+            "é".repeat(500),
+            "  Keep these spaces  ".into(),
+        ] {
+            let command = LockCommand {
+                duration_secs: 300,
+                message: message.clone(),
+            };
+            assert!(command.validate().is_ok());
+            assert_eq!(command.message, message);
+        }
     }
 }

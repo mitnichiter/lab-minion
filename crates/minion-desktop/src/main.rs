@@ -1,10 +1,14 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod video_transport;
+
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 use minion_core::{AgentConfig, CommandEnvelope, LockCommand, WebsitePolicy, DEFAULT_NOTICE};
 use minion_desktop::{
-    capture_jpeg, lock_interaction, lock_status, plan_website_policy, preview_notice,
-    preview_overlay, remove_website_policy, show_notice, unlock_interaction, LockStatus,
+    lock_interaction, lock_status, plan_website_policy, preview_notice, preview_overlay,
+    remove_website_policy, show_notice, unlock_interaction, LockStatus,
 };
 use reqwest::{blocking::Client, Certificate};
 use serde::{Deserialize, Serialize};
@@ -37,13 +41,17 @@ enum Commands {
         #[arg(long)]
         config: PathBuf,
     },
-    Capture {
+    /// Measure generated test-window video for one second without saving desktop contents.
+    VideoBenchmark {
         #[arg(long)]
-        output: PathBuf,
-        #[arg(long, default_value_t = 1280)]
-        max_width: u32,
-        #[arg(long, default_value_t = 65)]
-        quality: u8,
+        report: PathBuf,
+    },
+    /// Explicitly pause input with a visible overlay for at most two seconds.
+    InputSmoke {
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=2))]
+        seconds: u32,
+        #[arg(long)]
+        report: PathBuf,
     },
     PreviewNotice {
         #[arg(long, default_value_t = 3)]
@@ -64,28 +72,47 @@ enum Commands {
     PolicyRemove,
 }
 
-fn main() -> Result<()> {
+fn main() {
+    std::panic::set_hook(Box::new(|_| diagnostic("helper_panic", None)));
+    if let Err(error) = execute_cli() {
+        diagnostic("helper_failed", Some(&error));
+        std::process::exit(1);
+    }
+}
+
+fn execute_cli() -> Result<()> {
     match Cli::parse().command {
         Commands::Run { config } => run(AgentConfig::load(config)?),
-        Commands::Capture {
-            output,
-            max_width,
-            quality,
-        } => {
-            let frame = capture_jpeg(max_width, quality)?;
-            // Explicit capture is an operator-invoked QA action, never a helper fallback.
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&output)
-                .context("capture output already exists or cannot be created")?;
-            file.write_all(&frame.jpeg)?;
-            file.sync_all()?;
-            println!(
-                "{}",
-                serde_json::json!({"width":frame.width,"height":frame.height,"captured_at":frame.captured_at,"output":output})
+        Commands::VideoBenchmark { report } => {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            let measurement = runtime.block_on(minion_desktop::video::benchmark())?;
+            write_report(&report, &measurement)
+        }
+        Commands::InputSmoke { seconds, report } => {
+            let _cleanup = SessionCleanup;
+            let started = Instant::now();
+            lock_interaction(seconds, "Authorized input smoke test. This visible pause automatically releases within two seconds. Ctrl+Alt+Delete remains available.")?;
+            let applied = lock_status().locked;
+            ensure!(applied, "input smoke restriction was not applied");
+            // Release slightly before the requested bound; the native hook deadline is independent.
+            let release_after = Duration::from_millis(seconds as u64 * 1000 - 50);
+            while lock_status().locked && started.elapsed() < release_after {
+                thread::sleep(Duration::from_millis(10));
+            }
+            unlock_interaction()?;
+            ensure!(
+                !lock_status().locked,
+                "input smoke restriction did not release"
             );
-            Ok(())
+            write_report(
+                &report,
+                &serde_json::json!({
+                    "applied": applied, "ready": applied, "released": true, "duration_secs": seconds,
+                    "elapsed_ms": started.elapsed().as_millis(), "input_method": "standard_user_low_level_hooks",
+                }),
+            )
         }
         Commands::PreviewNotice { seconds, text } => {
             preview_notice(text.as_deref().unwrap_or(DEFAULT_NOTICE), seconds)?;
@@ -110,6 +137,47 @@ fn main() -> Result<()> {
     }
 }
 
+fn write_report(path: &Path, value: &impl Serialize) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .context("report already exists or cannot be created")?;
+    serde_json::to_writer_pretty(&mut file, value)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// One bounded, per-user diagnostic file; never log credentials, command payloads or frames.
+fn diagnostic(event: &str, error: Option<&anyhow::Error>) {
+    static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_guard) = WRITE.lock() else { return };
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let directory = PathBuf::from(local).join("LabMinion").join("diagnostics");
+    if fs::create_dir_all(&directory).is_err() {
+        return;
+    }
+    let path = directory.join("helper.log");
+    if fs::metadata(&path).is_ok_and(|m| m.len() >= 64 * 1024) {
+        let previous = directory.join("helper.previous.log");
+        let _ = fs::remove_file(&previous);
+        let _ = fs::rename(&path, previous);
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        // Only local errors are passed here; remote response bodies are never logged.
+        let detail = error.map(|e| e.to_string()).unwrap_or_default();
+        let detail: String = detail
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(384)
+            .collect();
+        let _ = writeln!(file, "{} {event} {detail}", Utc::now().to_rfc3339());
+    }
+}
+
 #[derive(Deserialize)]
 struct HelperToken {
     token: String,
@@ -125,8 +193,11 @@ struct PollRequest<'a> {
 #[derive(Deserialize)]
 struct PollResponse {
     capture_requested: bool,
+    keyframe_requested: bool,
     max_width: u32,
-    quality: u8,
+    max_height: u32,
+    target_fps: u32,
+    bitrate_bps: u32,
     command: Option<HelperCommand>,
 }
 #[derive(Deserialize)]
@@ -157,7 +228,7 @@ struct SessionCleanup;
 impl Drop for SessionCleanup {
     fn drop(&mut self) {
         if let Err(error) = unlock_interaction() {
-            eprintln!("Session cleanup: {error}");
+            diagnostic("session_cleanup_failed", Some(&error));
         }
     }
 }
@@ -179,7 +250,8 @@ fn run(config: AgentConfig) -> Result<()> {
     config.validate()?;
     let address: SocketAddr = config.bind_address.parse()?;
     let base = format!("https://localhost:{}", address.port());
-    let certificate = Certificate::from_pem(&read_bounded(&config.tls_cert_path, 128 * 1024)?)?;
+    let certificate_pem = read_bounded(&config.tls_cert_path, 128 * 1024)?;
+    let certificate = Certificate::from_pem(&certificate_pem)?;
     let token: HelperToken =
         serde_json::from_slice(&read_bounded(&config.helper_token_path(), 4096)?)?;
     ensure!(
@@ -192,8 +264,8 @@ fn run(config: AgentConfig) -> Result<()> {
         .https_only(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(2))
-        .timeout(Duration::from_secs(3))
+        .connect_timeout(Duration::from_millis(500))
+        .timeout(Duration::from_millis(750))
         .build()?;
     // No remembered/preview acknowledgement: every helper launch requires the actual login notice.
     ensure!(
@@ -202,71 +274,76 @@ fn run(config: AgentConfig) -> Result<()> {
     );
     let _cleanup = SessionCleanup;
     let running = Arc::new(AtomicBool::new(true));
-    let signal = running.clone();
-    ctrlc::set_handler(move || signal.store(false, Ordering::SeqCst))?;
+    #[cfg(not(windows))]
+    {
+        let signal = running.clone();
+        ctrlc::set_handler(move || signal.store(false, Ordering::SeqCst))?;
+    }
     let session_id = Uuid::new_v4().to_string();
     let receipts = receipt_directory(config.device_id)?;
     prune_receipts(&receipts)?;
+    let video = video_transport::VideoTransport::start(
+        address.port(),
+        certificate_pem,
+        token.token.clone(),
+        session_id.clone(),
+    )?;
     let mut prune_at = Instant::now() + Duration::from_secs(60);
     let mut pending = None;
     let mut retry_delay_ms = 500u64;
     while running.load(Ordering::SeqCst) {
+        let poll_started = Instant::now();
         let poll = poll(&client, &base, &token.token, &session_id, pending.as_ref());
         match poll {
             Ok(response) => {
                 pending = None;
                 retry_delay_ms = 500;
+                video.update(
+                    response.capture_requested,
+                    response.keyframe_requested,
+                    minion_desktop::video::VideoConfig {
+                        max_width: response.max_width,
+                        max_height: response.max_height,
+                        target_fps: response.target_fps,
+                        bitrate_bps: response.bitrate_bps,
+                    },
+                );
                 if let Some(command) = response.command {
                     pending = Some(execute_command(command, &receipts));
                 }
-                if response.capture_requested && running.load(Ordering::SeqCst) {
-                    let frame = capture_jpeg(response.max_width, response.quality);
-                    match frame {
-                        Ok(frame) => {
-                            let outcome = client
-                                .post(format!("{base}/internal/session/frame"))
-                                .bearer_auth(&token.token)
-                                .header("content-type", "image/jpeg")
-                                .header("x-frame-width", frame.width)
-                                .header("x-frame-height", frame.height)
-                                .header("x-captured-at", frame.captured_at.to_rfc3339())
-                                .header("x-session-id", &session_id)
-                                .body(frame.jpeg)
-                                .send()
-                                .and_then(|response| response.error_for_status());
-                            if let Err(error) = outcome {
-                                eprintln!("Screen delivery unavailable: {error}");
-                            }
-                        }
-                        Err(error) => eprintln!("Screen capture unavailable: {error}"),
-                    }
-                }
                 if Instant::now() >= prune_at {
                     if let Err(error) = prune_receipts(&receipts) {
-                        eprintln!("Command receipt cleanup: {error}");
+                        diagnostic("receipt_cleanup_failed", Some(&error));
                     }
                     prune_at = Instant::now() + Duration::from_secs(60);
                 }
-                interruptible_sleep(&running, 500);
+                let remaining = Duration::from_millis(100).saturating_sub(poll_started.elapsed());
+                interruptible_sleep(&running, remaining.as_millis() as u64);
             }
             Err(error) => {
+                video.pause();
                 // A lost control connection must never prolong the local input restriction.
                 if let Err(unlock) = unlock_interaction() {
-                    eprintln!("Connection-loss unlock failed: {unlock}");
+                    diagnostic("disconnect_unlock_failed", Some(&unlock));
                 }
-                eprintln!("Session service unavailable: {error}");
+                diagnostic("control_poll_failed", Some(&error));
                 interruptible_sleep(&running, retry_delay_ms);
                 retry_delay_ms = (retry_delay_ms * 2).min(5000);
             }
         }
     }
-    unlock_interaction()
+    let released = unlock_interaction();
+    drop(video);
+    released
 }
 
 fn interruptible_sleep(running: &AtomicBool, milliseconds: u64) {
     let end = Instant::now() + Duration::from_millis(milliseconds);
     while running.load(Ordering::SeqCst) && Instant::now() < end {
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(
+            end.saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(10)),
+        );
     }
 }
 fn poll(
@@ -423,7 +500,7 @@ fn execute_command(command: HelperCommand, directory: &Path) -> CommandResult {
         })();
         if let Err(error) = persist {
             // The durable pre-action claim still forbids replay; report the actual action outcome.
-            eprintln!("Command result persistence failed: {error}");
+            diagnostic("receipt_persistence_failed", Some(&error));
         }
         Ok(reported)
     })();

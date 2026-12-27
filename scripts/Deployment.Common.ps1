@@ -78,9 +78,10 @@ function Assert-LabMinionFirewallOwnership {
                     switch ($part.Trim()) {
                         'Domain' { $flag = 1 }
                         'Private' { $flag = 2 }
+                        'Public' { $flag = 4 }
                         default { $null = [int]::TryParse($part.Trim(), [ref]$flag) }
                     }
-                    if ($flag -lt 1 -or $flag -gt 3 -or ($profileFlags -band $flag) -ne 0) {
+                    if ($flag -notin @(1, 2, 3, 4, 7) -or ($profileFlags -band $flag) -ne 0) {
                         $mismatch = 'profiles'
                         break
                     }
@@ -88,10 +89,77 @@ function Assert-LabMinionFirewallOwnership {
                 }
                 if ($mismatch) { break }
             }
-            if ($profileFlags -ne 3) { $mismatch = 'profiles' }
+            if ($profileFlags -notin @(3, 7)) { $mismatch = 'profiles' }
         }
     }
     if ($mismatch) { throw "Firewall rule no longer matches this installation: $RuleName ($mismatch)" }
+}
+
+function Assert-LabMinionSessionTaskOwnership {
+    param([Parameter(Mandatory)]$Task, [Parameter(Mandatory)][string]$Desktop, [Parameter(Mandatory)][string]$ConfigPath)
+    $actions = @($Task.Actions)
+    $triggers = @($Task.Triggers)
+    $settings = $Task.Settings
+    $groupName = [string]$Task.Principal.GroupId
+    try {
+        if ($groupName -match '^S-\d-') {
+            $groupSid = (New-Object Security.Principal.SecurityIdentifier($groupName)).Value
+        } else {
+            $groupSid = (New-Object Security.Principal.NTAccount($groupName)).Translate([Security.Principal.SecurityIdentifier]).Value
+        }
+    } catch {
+        throw 'Session helper task principal cannot be resolved to the built-in Users SID; refusing to use or remove it.'
+    }
+    if ($Task.TaskName -cne 'LabMinion.SessionHelper' -or $Task.TaskPath -cne '\' -or
+        $actions.Count -ne 1 -or $actions[0].Execute -cne $Desktop -or
+        $actions[0].Arguments -cne ('run --config "' + $ConfigPath + '"') -or
+        $actions[0].WorkingDirectory -cne [IO.Path]::GetDirectoryName($Desktop) -or
+        $groupSid -cne 'S-1-5-32-545' -or
+        [string]$Task.Principal.RunLevel -notin @('Limited', '0') -or
+        [string]$Task.Principal.LogonType -notin @('Group', '4') -or
+        $triggers.Count -ne 1 -or $triggers[0].CimClass.CimClassName -cne 'MSFT_TaskLogonTrigger' -or
+        -not $triggers[0].Enabled -or -not [string]::IsNullOrEmpty([string]$triggers[0].UserId) -or
+        -not $settings.Enabled -or [string]$settings.MultipleInstances -notin @('Parallel', '0') -or
+        $settings.ExecutionTimeLimit -cne 'PT0S' -or $settings.RestartCount -ne 3 -or
+        $settings.RestartInterval -cne 'PT1M' -or $settings.DisallowStartIfOnBatteries -or
+        $settings.StopIfGoingOnBatteries) {
+        throw 'Session helper task does not match this installation; refusing to use or remove it.'
+    }
+}
+
+function Start-LabMinionSessionHelper {
+    param(
+        [Parameter(Mandatory)]$RegisteredTask,
+        [Parameter(Mandatory)][int]$SessionId,
+        [Parameter(Mandatory)][string]$Desktop
+    )
+    if ($SessionId -eq 0) {
+        return [pscustomobject]@{ State = 'NoInteractiveSession'; SessionId = 0; NoticeAcknowledged = $false }
+    }
+    if ($SessionId -lt 0) { throw 'Cannot determine the interactive Windows session for the monitoring notice.' }
+    $recovery = "Lab Minion service and files are installed, but the interactive helper could not start in session $SessionId. No screen/input readiness is claimed. Open Task Scheduler, inspect LabMinion.SessionHelper history and its Limited Users principal, then sign out and back in to retry the normal logon task. Do not run the helper as administrator or bypass the monitoring notice. Use Apps & features to remove the installation if recovery fails."
+    $running = $null
+    try {
+        # TASK_RUN_USE_SESSION_ID selects the caller's interactive session without
+        # inheriting setup's elevated token. The registered Limited group principal wins.
+        $running = $RegisteredTask.RunEx($null, 4, $SessionId, $null)
+        if ($null -eq $running) { throw 'Task Scheduler did not return a running task instance.' }
+        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $running.Refresh()
+            if ([int]$running.State -notin @(2, 4)) { throw 'The helper task exited before its monitoring notice could be displayed.' }
+            $processes = @(Get-CimInstance -ClassName Win32_Process -Filter ("Name='minion-desktop.exe' AND SessionId=" + $SessionId) |
+                Where-Object { [string]::Equals([string]$_.ExecutablePath, $Desktop, [StringComparison]::OrdinalIgnoreCase) })
+            if ([int]$running.State -eq 4 -and $processes.Count -gt 0) {
+                return [pscustomobject]@{ State = 'LaunchedNoticePending'; SessionId = $SessionId; NoticeAcknowledged = $false }
+            }
+            Start-Sleep -Milliseconds 100
+        } while ($deadline.ElapsedMilliseconds -lt 10000)
+        throw 'The registered task did not produce the installed helper in the selected session within 10 seconds.'
+    } catch { throw "$recovery Detail: $($_.Exception.Message)" }
+    finally {
+        if ($null -ne $running -and [Runtime.InteropServices.Marshal]::IsComObject($running)) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($running) }
+    }
 }
 
 function Assert-LabMinionNoReparsePoint {
@@ -410,6 +478,13 @@ function Invoke-LabMinionSetupRequest {
             if ($installation.PSObject.Properties['Message'] -and $installation.Message) { throw ([string]$installation.Message) }
             throw 'Installer did not report a successful installation.'
         }
+        if (-not $installation.PSObject.Properties['HelperLaunch'] -or -not $installation.HelperLaunch -or
+            $installation.HelperLaunch.State -cnotin @('LaunchedNoticePending', 'NoInteractiveSession') -or
+            $installation.HelperLaunch.NoticeAcknowledged -isnot [bool] -or $installation.HelperLaunch.NoticeAcknowledged -or
+            ($installation.HelperLaunch.State -ceq 'NoInteractiveSession' -and $installation.HelperLaunch.SessionId -ne 0) -or
+            ($installation.HelperLaunch.State -ceq 'LaunchedNoticePending' -and $installation.HelperLaunch.SessionId -le 0)) {
+            throw 'Installer did not confirm automatic helper launch or a noninteractive installation. Inspect LabMinion.SessionHelper in Task Scheduler; do not launch the helper elevated or bypass its notice.'
+        }
         $agent = Join-Path $payloadDirectory 'minion-agent.exe'
         $config = Join-Path $env:ProgramData 'LabMinion\config.toml'
         $service = Get-Service -Name LabMinion -ErrorAction Stop
@@ -429,9 +504,14 @@ function Invoke-LabMinionSetupRequest {
         if ($status.status -cne 'enrolled' -or $status.cloud_configured -isnot [bool] -or -not $status.cloud_configured) {
             throw 'Agent status did not confirm an enrolled cloud device.'
         }
-        $message = 'Lab Minion is installed, its service is running, and cloud registration is confirmed.'
+        $message = 'Lab Minion is installed, its service is running, and cloud registration is confirmed. '
+        if ($installation.HelperLaunch.State -ceq 'LaunchedNoticePending') {
+            $message += 'The standard-user helper was started in this Windows session. Its disclosed monitoring notice still requires acknowledgement before screen viewing or input pause can become ready.'
+        } else {
+            $message += 'Setup ran outside an interactive session. The Limited Users task will display the monitoring notice at the next user logon; screen viewing and input pause are not ready.'
+        }
         if ($installation.RecoveryArchiveDirectory) { $message += " The prior incomplete copy was preserved at $($installation.RecoveryArchiveDirectory)." }
-        return [pscustomobject]@{ Success = $true; Preview = $false; ServiceState = [string]$service.Status; AgentStatus = $status; RecoveryArchiveDirectory = $installation.RecoveryArchiveDirectory; Message = $message }
+        return [pscustomobject]@{ Success = $true; Preview = $false; ServiceState = [string]$service.Status; AgentStatus = $status; HelperLaunch = $installation.HelperLaunch; RecoveryArchiveDirectory = $installation.RecoveryArchiveDirectory; Message = $message }
     }
     if ($previewRequested) {
         return [pscustomobject]@{ Success = $false; Preview = $true; Validated = $true; Message = 'Uninstall request validated only. No system changes were made.'; CloudRetired = $false; RestartRequired = $false }

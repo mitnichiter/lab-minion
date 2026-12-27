@@ -6,7 +6,9 @@ Use this reference to implement an authorized Android or other native client. It
 
 LAN base URL: `https://DEVICE_HOST:48443`. WebSockets use `wss://` at the
 same host and port. Lab Minion binds to `0.0.0.0:48443` and mDNS is enabled.
-The firewall permits only Domain and Private profiles on `LocalSubnet`.
+App-specific firewall rules permit TCP 48443 and UDP 5353 on Domain, Private,
+and Public profiles, restricted to `LocalSubnet`. These are Windows network
+profiles, not an Internet relay or permission to expose the service publicly.
 Pin the device's IT-distributed public certificate and verify its hostname.
 A discovery advertisement does not establish trust.
 
@@ -25,14 +27,14 @@ The following routes use the indicated scopes:
 | `GET /health` | None | `200` health object |
 | `GET /v1/telemetry` | `telemetry:read` | `200` telemetry object; `503` during warmup |
 | `GET /v1/telemetry/stream` | `telemetry:read` | WebSocket JSON text messages, one telemetry object each |
-| `GET /v1/screen` | `screen:view` | WebSocket session-status text and binary JPEG messages |
-| `POST /v1/commands/lock` | `session:lock` | `202 {"command_id":"UUID","status":"queued"}` |
-| `POST /v1/commands/unlock` | `session:lock` | `202` with the same queued response shape |
+| `GET /v2/screen` | `screen:view` | WebSocket session-status text and binary H.264 video packets |
+| `POST /v1/commands/lock` | `session:lock` | `202` queued receipt or `200` terminal receipt |
+| `POST /v1/commands/unlock` | `session:lock` | `202` queued receipt or `200` terminal receipt |
 | `GET /v1/commands/COMMAND_ID` | `session:lock` or `policy:write` | Command status object |
 | `POST /v1/policies/website` | `policy:write` | Website policy result object; inspect `status`, not only HTTP success |
 | `GET /v1/audit` | `audit:read` | Array of at most 100 audit events |
 
-Missing, invalid, or expired credentials return `401`; a valid grant without the required scope returns `403`. Invalid commands return `400`, reused command IDs and unavailable acknowledged helpers return `409`, unknown command IDs return `404`, and rate/capacity limits return `429`. Handler errors use `{"error":"MESSAGE"}`; framework-level malformed-body errors need not use that shape. Don't treat network loss as a successful command.
+Missing, invalid, or expired credentials return `401`; a valid grant without the required scope returns `403`. Invalid commands return `400`, conflicting reuse of a command ID returns `409`, unknown command IDs return `404`, and rate/capacity limits return `429`. An exact retry returns the existing receipt instead of repeating the action. An unavailable helper produces a persisted `failed` command receipt with HTTP `200`, not an applied pause. Handler errors use `{"error":"MESSAGE"}`; framework-level malformed-body errors need not use that shape. Don't treat network loss or HTTP success alone as a successful command.
 
 ### Health
 
@@ -57,34 +59,159 @@ Cloud `latest_metrics` records separate `observed_at` (device time) from `receiv
 
 ### Screen stream
 
-The first text message has this shape:
+Connect to `wss://DEVICE_HOST:48443/v2/screen` with a `screen:view` grant
+in the upgrade headers. Pin the registered certificate and verify the
+hostname as for other LAN requests. The v1 JPEG endpoint is removed; there is
+no JPEG fallback, audio track, Internet relay, or remote input injection.
+
+The first text message describes the stream:
 
 ```json
-{"type":"session","session_ready":false,"format":"image/jpeg","max_width":1280,"max_fps":2}
+{
+  "type": "session_status",
+  "protocol_version": 2,
+  "device_id": "DEVICE_UUID",
+  "session_ready": false,
+  "format": "video/avc",
+  "framing": "annex-b",
+  "max_width": 1920,
+  "max_height": 1080,
+  "max_fps": 60,
+  "bitrate_bps": 6000000,
+  "stream_id": "STREAM_UUID"
+}
 ```
 
-Readiness changes produce `{"type":"session","session_ready":true}` or `false`. Treat each binary WebSocket message as one complete JPEG after reassembling transport fragments. Do not decode text messages as images. The server sends no frame without an authenticated viewer and an acknowledged active Windows helper. No screenshot appears automatically merely because telemetry is available. Secure desktop, sign-out, workstation lock, or helper disconnection can interrupt viewing. This API has no remote keyboard/mouse injection.
+`DEVICE_UUID` identifies the enrolled PC; `STREAM_UUID` identifies this stream.
+Readiness changes and capture/encoder errors arrive as additional text status
+messages. Don't pass text messages to the video decoder. The limits describe
+a target of up to 1920 × 1080 at 60 fps and 6 Mbps, not guaranteed throughput.
+Hardware encoding is preferred; available encoder mode and actual frame rate
+depend on the PC, display, LAN, and receiving phone.
 
-### Command envelope
+Each binary WebSocket message contains one complete H.264 Annex-B access
+unit after a 32-byte header. Reassemble WebSocket fragments before parsing.
+All multibyte header integers use big-endian byte order:
 
-Lock, unlock, and website-policy POST bodies share this envelope:
+| Bytes | Field | Value or meaning |
+| --- | --- | --- |
+| 0–3 | Magic | ASCII `LMV2` |
+| 4 | Protocol version | `2` |
+| 5 | Flags | Bit 0 marks a keyframe; other bits are zero |
+| 6–7 | Reserved | Zero |
+| 8–15 | Sequence | Unsigned 64-bit sequence number |
+| 16–23 | Presentation time | Unsigned 64-bit microseconds relative to stream start |
+| 24–25 | Width | Unsigned 16-bit pixels |
+| 26–27 | Height | Unsigned 16-bit pixels |
+| 28–31 | Payload length | Unsigned 32-bit byte count, excluding the header |
+
+The payload is at most 2 MiB. Dimensions must be positive and even, no larger
+than 1920 × 1080 or 2,073,600 pixels. Sequence and presentation time increase
+within a stream. Keyframes include the H.264 sequence/picture parameter sets
+(SPS/PPS) and an instantaneous decoder refresh (IDR) picture. Start decoding
+only at a self-contained keyframe. Android decodes to a `MediaCodec` Surface,
+not a sequence of bitmap images.
+
+To resynchronize, send this text message:
+
+```json
+{"type":"request_keyframe"}
+```
+
+Requests are rate-limited. After a sequence gap, queue overflow, or decoder
+reset, discard dependent frames and wait for SPS/PPS plus an IDR. Keep queues
+bounded; don't drop an interdependent frame and decode its later dependents.
+A stalled connection closes rather than accumulating seconds of video.
+Reset decoder state when the stream ID changes.
+
+The server sends no video without an authenticated foreground viewer and an
+acknowledged active Windows helper. Telemetry availability doesn't imply
+capture readiness. Secure desktop, workstation lock, sign-out, helper
+disconnection, grant expiry, or device retirement can end viewing. Stop
+playback and release the decoder/Surface when leaving the viewer or losing
+readiness. No audio is captured or streamed.
+
+### Input pause and release
+
+For one explicit action, generate one non-nil UUID `command_id`. Send the LAN
+request and cloud `command` action concurrently with that same identity.
+Retries reuse the same ID and canonical device, actor, action, and payload.
+Generate a different ID for a different action, including release.
+
+For `POST /v1/commands/lock`, send:
 
 ```json
 {
   "command_id": "6a6daf17-c7d8-4b4c-a937-61a89e58a776",
-  "issued_at": "2026-12-26T10:00:00Z",
-  "expires_at": "2026-12-26T10:01:00Z",
-  "payload": {"duration_secs":30,"message":"Lab maintenance"}
+  "duration_secs": 30,
+  "message": "Lab maintenance"
 }
 ```
 
-Generate a new non-nil UUID and current timestamps for each action; the dates shown are illustrative, not reusable requests. Command lifetime must be positive and at most 300 seconds; the agent rejects expired commands and issue times more than 30 seconds in the future. The actor comes from the grant, never a payload field. Replaying an already-reserved ID does not repeat the action.
+`duration_secs` is 1–300. Use a nonempty message of at most 500 characters
+and at most 1,024 UTF-8 bytes. For `POST /v1/commands/unlock`, send:
 
-For lock, `duration_secs` is 1–300. For cross-cloud/LAN compatibility, use a nonempty message of at most 500 characters and at most 1,024 UTF-8 bytes. For unlock, `payload` is JSON `null`. Queued is not applied: poll the command status endpoint. Its object contains `command_id`, `status` (`queued`, `applied`, `failed`, or `expired`), nullable `error`, and `expires_at`.
+```json
+{"command_id":"109586f2-0704-44f0-9b5f-cee9175d50d3"}
+```
 
-The lock endpoint requires an acknowledged active helper; it never makes session 0 interactive. Input restriction can fail due to Windows rights. Ctrl+Alt+Delete and administrator recovery remain available. Don't infer successful input restriction from an overlay or a `202` response.
+The actor comes from the scoped grant, never a request field. A cached grant
+is usable only while it remains valid and scoped to this device and actor;
+LAN delivery doesn't bypass authorization when cloud access is unavailable.
+The direct LAN request has a 60-second command lifetime. This delivery
+deadline is separate from the requested 1–300-second pause duration.
+
+Receipts contain `command_id`, `status` (`queued`, `applied`, `failed`, or
+`expired`), nullable `error`, and `expires_at`. HTTP `202` with `queued` means
+pending, not applied; HTTP `200` carries a terminal receipt, including failures.
+Poll `GET /v1/commands/COMMAND_ID` or cloud `command_status` for the result.
+The PC's actual terminal receipt takes precedence over a merely queued cloud
+receipt; later cloud queue expiry doesn't undo an already applied command.
+Report LAN-only or cloud-only delivery honestly; don't turn an unavailable
+route into a success.
+
+The PC durably claims one command identity across both transports. Exact
+duplicates return the existing receipt and neither reapply nor extend a
+pause. Conflicting device, actor, action, or payload reuse is rejected.
+Cloud delivery after LAN application acknowledges the existing actual
+result without executing again. Replay protection survives a PC restart;
+an expired command or failed helper application isn't silently retried as a
+fresh pause.
+
+Cloud terminal command identities and receipts are retained for replay
+protection. Telemetry-history retention doesn't make an old command UUID
+reusable. Always generate a fresh ID for a different explicit action.
+
+An acknowledged active helper is required. Standard-user input pause uses a
+disclosed timed overlay and low-level keyboard/mouse hooks rather than
+privileged `BlockInput`. `applied` is reported only after the overlay and
+hooks are established. Timeout, release, disconnection, secure-desktop switch,
+and helper shutdown remove the restriction. Ctrl+Alt+Delete and administrator
+recovery remain available; no automatic elevation is required.
 
 ### Website policy
+
+The website-policy POST uses a command envelope:
+
+```json
+{
+  "command_id": "2d054ce9-0033-4012-a690-745e6fd50883",
+  "issued_at": "2026-12-26T10:00:00Z",
+  "expires_at": "2026-12-26T10:01:00Z",
+  "payload": {
+    "policy_id": "f8f9d21b-72eb-4fd3-9cb3-e3831bdb0a1a",
+    "version": 1,
+    "blocked_urls": ["example.com"],
+    "allowed_urls": ["https://example.com/approved"]
+  }
+}
+```
+
+Generate a fresh UUID and current timestamps; the dates are illustrative,
+not reusable requests. Command lifetime must be positive and at most 300
+seconds. The agent rejects expired commands and issue times more than 30
+seconds in the future. The actor comes from the grant. Replaying a reserved
+ID doesn't repeat the action.
 
 The envelope's `payload` is a policy object:
 
@@ -130,6 +257,14 @@ Android encrypts the admin token with Android Keystore and disables app-data bac
 
 `/admin-api` requires `Authorization: Bearer ADMIN_TOKEN` and `{action,payload}`. Supported actions are `snapshot`, `history`, `grant`, `command`, `command_status`, `policy_get`, `policy_set`, `retire`, `acknowledge_alert`, `create_fault`, `resolve_fault`, `schedule_maintenance`, and `complete_maintenance`. The server derives the lab and accountable actor from the client credential, rejects cross-lab identifiers, and audits changes. A saved policy or queued command is not proof that the Windows agent applied it.
 
+For the `command` action, Android supplies the same `command_id` UUID as its
+concurrent LAN request. The field is optional for older clients; omission
+lets the server generate an ID, which doesn't provide cross-route identity.
+Exact retries return the original command receipt. Reusing an ID with a
+different device, actor, action, or payload is rejected; retries still require
+valid, unrevoked authority for the same lab. Cloud queue acceptance isn't
+proof of Windows application.
+
 Authorized snapshots include each computer's public TLS certificate. LAN clients verify that exact certificate and its hostname before using a short-lived scoped grant; they never trust discovery alone.
 
 The following device setup routes are separate from administrator APIs:
@@ -174,9 +309,9 @@ rows.
 
 ### Device synchronization
 
-This is a Windows device protocol, not a mobile command endpoint. The request contains `schema_version:1`, `audit` (up to 100 audit events), and `command_results` (up to 100 `{command_id,status,error}` objects; status `applied` or `failed`).
+This is a Windows device protocol, not a mobile command endpoint. Version 0.2 sends `schema_version:2`; version `1` remains supported for live-command delivery. Telemetry and ingestion stay at schema version `1`. The sync request also contains `audit` (up to 100 audit events) and `command_results` (up to 100 `{command_id,status,error}` objects; status `applied`, `failed`, or `expired`).
 
-The response contains `accepted`, `audit_accepted`, `command_results_accepted`, `policies` (policy objects), `commands` (objects with `kind`, `actor`, and `envelope`), and `server_received_at`. Kinds are `lock` or `unlock`; `actor` is the requesting Supabase user UUID string. ACK counts include valid retransmitted items. Cloud commands retain their expiration and can expire offline; a queued database row isn't proof of execution.
+The response contains `accepted`, `audit_accepted`, `command_results_accepted`, `policies` (policy objects), `commands` (at most 100 objects with `kind`, `actor`, and `envelope`), and `server_received_at`. Kinds are `lock` or `unlock`; `actor` is the server-verified requesting actor. ACK counts include valid retransmitted items. Schema version `2` also reconciles recent, unconfirmed expired commands: report a matching durable LAN result, or record expiry without executing an unseen expired command. A queued database row isn't proof of execution. Never execute the same command ID again or extend its recorded deadline.
 
 ### Supabase tables and RPCs
 

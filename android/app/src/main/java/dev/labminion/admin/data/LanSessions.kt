@@ -1,11 +1,10 @@
 package dev.labminion.admin.data
 
-import android.graphics.BitmapFactory
 import dev.labminion.admin.core.*
+import dev.labminion.admin.video.VideoProtocol
+import dev.labminion.admin.video.VideoStream
 import java.io.IOException
 import java.util.Collections
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.awaitClose
@@ -61,7 +60,7 @@ internal class LanSessions(
     }.flowOn(Dispatchers.IO)
 
     private fun telemetrySocket(target: Target, access: ControlGrant, deviceId: String): Flow<TelemetrySample> = callbackFlow {
-        val client = registeredCertificateClient(checkNotNull(target.certificate))
+        val client = registeredCertificateClient(checkNotNull(target.certificate), checkNotNull(target.endpoint))
         val socket = client.newWebSocket(request(checkNotNull(target.endpoint), "/v1/telemetry/stream", access), object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (!foreground.value || text.toByteArray().size > 128 * 1024) { webSocket.cancel(); return }
@@ -96,7 +95,7 @@ internal class LanSessions(
                     send(ScreenState.Connecting)
                     try {
                         val access = grant(deviceId, listOf("screen:view"))
-                        screenSocket(target, access).collect { send(it) }
+                        screenSocket(target, access, deviceId).collect { send(it) }
                         send(ScreenState.Unavailable("Screen session ended. Close and reopen the viewer to reconnect."))
                     } catch (cancelled: CancellationException) { throw cancelled }
                     catch (error: Exception) {
@@ -110,57 +109,90 @@ internal class LanSessions(
         }
     }.buffer(1, BufferOverflow.DROP_OLDEST).flowOn(Dispatchers.IO)
 
-    private fun screenSocket(target: Target, access: ControlGrant): Flow<ScreenState> = callbackFlow {
-        val client = registeredCertificateClient(checkNotNull(target.certificate))
-        val ready = AtomicBoolean(false)
-        var hasFormat = false
-        val lastFrameAt = AtomicLong(0L)
-        val socket = client.newWebSocket(request(checkNotNull(target.endpoint), "/v1/screen", access), object : WebSocketListener() {
+    private fun screenSocket(target: Target, access: ControlGrant, deviceId: String): Flow<ScreenState> = callbackFlow {
+        val client = registeredCertificateClient(checkNotNull(target.certificate), checkNotNull(target.endpoint))
+        val lock = Any()
+        var video: VideoStream? = null
+        var captureStarted = false
+        val socket = client.newWebSocket(request(checkNotNull(target.endpoint), "/v2/screen", access), object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (!foreground.value) { webSocket.cancel(); return }
-                if (text.length > 4096) { close(IOException("Invalid screen session message.")); webSocket.cancel(); return }
                 try {
-                    val session = wireJson.parseToJsonElement(text).jsonObject
-                    if (session["type"]?.jsonPrimitive?.content != "session") throw IOException("Invalid screen session message.")
-                    session["format"]?.let { hasFormat = it.jsonPrimitive.content == "image/jpeg" }
-                    ready.set(session["session_ready"]?.jsonPrimitive?.booleanOrNull == true && hasFormat)
-                    lastFrameAt.set(System.currentTimeMillis())
-                    trySend(if (ready.get()) ScreenState.Connecting else ScreenState.Unavailable("The interactive Windows session is unavailable or its monitoring notice has not been acknowledged."))
-                } catch (_: Exception) { ready.set(false); close(IOException("The PC sent an invalid screen session.")); webSocket.cancel() }
+                    val heartbeat = VideoProtocol.heartbeat(text)
+                    if (heartbeat != null) {
+                        synchronized(lock) {
+                            val current = video
+                            if (current != null) {
+                                require(current.streamId == heartbeat.streamId) { "Heartbeat identity does not match the authorized screen stream." }
+                                if (heartbeat.ready && heartbeat.captureActive) {
+                                    captureStarted = true
+                                    current.alive()
+                                } else if (captureStarted) {
+                                    current.close(); video = null
+                                    trySend(ScreenState.Unavailable("The Windows screen helper is not actively capturing. Check its signed-in session and monitoring notice."))
+                                }
+                            }
+                        }
+                        return
+                    }
+                    val session = VideoProtocol.session(text, deviceId)
+                    synchronized(lock) {
+                        if (!session.ready) {
+                            video?.close(); video = null
+                            trySend(ScreenState.Unavailable(session.error ?: "The Windows helper is not ready. Sign in to Windows and acknowledge its monitoring notice."))
+                        } else if (video?.streamId != session.streamId) {
+                            video?.close()
+                            val next = VideoStream(session.streamId, session.encoder, keyframeRequest = {
+                                if (!webSocket.send("{\"type\":\"request_keyframe\"}")) webSocket.cancel()
+                            })
+                            video = next
+                            captureStarted = false
+                            trySend(ScreenState.Stream(next))
+                            next.alive()
+                        } else {
+                            video?.updateEncoder(session.encoder)
+                        }
+                    }
+                } catch (error: Exception) {
+                    synchronized(lock) { video?.close(); video = null }
+                    close(IOException(error.message ?: "The PC sent an invalid v2 screen session.", error)); webSocket.cancel()
+                }
             }
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                if (!foreground.value || !ready.get() || !hasFormat) return
-                if (bytes.size > MAX_FRAME_BYTES || bytes.size < 4 || bytes[0] != 0xff.toByte() || bytes[1] != 0xd8.toByte()) {
-                    ready.set(false); close(IOException("The screen frame exceeds the 2 MiB safety limit or is not JPEG.")); webSocket.cancel(); return
+                if (!foreground.value) { webSocket.cancel(); return }
+                try {
+                    synchronized(lock) {
+                        val stream = video ?: throw IOException("Video arrived before an authorized ready session.")
+                        stream.offer(VideoProtocol.decode(bytes))
+                        captureStarted = true
+                    }
+                } catch (error: Exception) {
+                    synchronized(lock) { video?.close(); video = null }
+                    close(IOException(error.message ?: "The PC sent an invalid H.264 screen packet.", error)); webSocket.cancel()
                 }
-                val jpeg = bytes.toByteArray()
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
-                if (bounds.outWidth <= 0 || bounds.outHeight <= 0 || bounds.outWidth > 1280 || bounds.outWidth.toLong() * bounds.outHeight > 8_000_000) {
-                    ready.set(false); close(IOException("The PC sent an invalid screen frame.")); webSocket.cancel(); return
-                }
-                val receivedAt = System.currentTimeMillis()
-                lastFrameAt.set(receivedAt)
-                trySend(ScreenState.Frame(jpeg, receivedAt))
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                ready.set(false); response?.close(); close(IOException("Screen viewing disconnected. Check the registered TLS certificate and hostname.", t))
+                synchronized(lock) { video?.close(); video = null }
+                response?.close(); close(IOException("Screen viewing disconnected. Check the PC helper, registered TLS certificate and hostname.", t))
             }
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { ready.set(false); webSocket.close(code, null); close() }
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { ready.set(false); close() }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                synchronized(lock) { video?.close(); video = null }
+                webSocket.close(code, null); close()
+            }
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                synchronized(lock) { video?.close(); video = null }; close()
+            }
         })
         sockets.add(socket)
-        val expiry = launch { delayUntilExpiry(access); ready.set(false); socket.cancel(); close() }
-        val stale = launch {
-            while (isActive) {
-                delay(1_000)
-                if (ready.get() && System.currentTimeMillis() - lastFrameAt.get() > 5_000) {
-                    trySend(ScreenState.Unavailable("No recent screen frame. Waiting for the Windows session."))
-                }
-            }
+        val expiry = launch {
+            delayUntilExpiry(access)
+            synchronized(lock) { video?.close(); video = null }
+            socket.cancel(); close()
         }
+        val stale = launch { while (isActive) { delay(1_000); synchronized(lock) { video?.tick() } } }
         awaitClose {
-            ready.set(false); expiry.cancel(); stale.cancel(); socket.cancel(); sockets.remove(socket)
+            synchronized(lock) { video?.close(); video = null }
+            expiry.cancel(); stale.cancel(); socket.cancel(); sockets.remove(socket)
             client.connectionPool.evictAll(); client.dispatcher.executorService.shutdown()
         }
     }.buffer(1, BufferOverflow.DROP_OLDEST)
@@ -171,9 +203,8 @@ internal class LanSessions(
     }
 
     private fun request(endpoint: LanEndpoint, path: String, access: ControlGrant): Request {
-        val url = HttpUrl.Builder().scheme("https").host(endpoint.host).port(endpoint.port).encodedPath(path).build()
+        val url = HttpUrl.Builder().scheme("https").host(endpoint.tlsHost).port(endpoint.port).encodedPath(path).build()
         return Request.Builder().url(url).header("Authorization", "Bearer ${access.token}").build()
     }
 
-    private companion object { const val MAX_FRAME_BYTES = 2 * 1024 * 1024 }
 }

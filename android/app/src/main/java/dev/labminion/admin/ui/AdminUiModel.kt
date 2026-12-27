@@ -85,7 +85,7 @@ internal class AdminUiModel(val repository: AdminRepository) : ViewModel() {
     }
 
     fun sendCommand(deviceId: String, lock: Boolean, duration: Int) {
-        runAction("Command queued. Delivery is not confirmation that the computer applied it.") {
+        runAction("Command receipt updated. Check its actual status below; queued does not mean applied.") {
             val receipt = repository.command(deviceId, lock, duration)
             _commandDevice.value = deviceId
             _command.value = receipt

@@ -88,6 +88,35 @@ function Assert-WorkerWarnings {
     Assert-SetupHandoff (($result.Warnings -join "`n").Contains('Fixture long warning ' + ('x' * 470) + '[redacted]')) 'Long diagnostics must redact the complete registration key before truncation.'
 }
 
+# Exercise launch outcomes without creating tasks, starting a real helper, or touching a notice.
+& {
+    $desktop = 'C:\Program Files\Lab Minion\minion-desktop.exe'
+    function Get-CimInstance { param($ClassName, $Filter) return [pscustomobject]@{ ExecutablePath = $desktop } }
+    $running = [pscustomobject]@{ State = 4 }
+    $running | Add-Member -MemberType ScriptMethod -Name Refresh -Value {}
+    $registered = [pscustomobject]@{ Running = $running; Failure = $false; RunCalls = 0 }
+    $registered | Add-Member -MemberType ScriptMethod -Name RunEx -Value {
+        param($Parameters, $Flags, $Session, $User)
+        if ($Flags -ne 4 -or $Session -ne 12 -or $null -ne $User -or $null -ne $Parameters) { throw 'The task must use only the current-session flag, not an elevated user or extra arguments.' }
+        $this.RunCalls++
+        if ($this.Failure) { throw 'Fixture Task Scheduler launch refused.' }
+        return $this.Running
+    }
+    $launch = Start-LabMinionSessionHelper -RegisteredTask $registered -SessionId 0 -Desktop $desktop
+    Assert-SetupHandoff ($launch.State -ceq 'NoInteractiveSession' -and $registered.RunCalls -eq 0 -and -not $launch.NoticeAcknowledged) 'Noninteractive setup must defer to the real logon task without starting or acknowledging a helper.'
+    $launch = Start-LabMinionSessionHelper -RegisteredTask $registered -SessionId 12 -Desktop $desktop
+    Assert-SetupHandoff ($launch.State -ceq 'LaunchedNoticePending' -and $launch.SessionId -eq 12 -and -not $launch.NoticeAcknowledged) 'A running helper must still require the real user monitoring notice, never report Ready.'
+    foreach ($failure in @('scheduler refusal', 'helper exited', 'missing task instance')) {
+        $registered.Failure = $failure -ceq 'scheduler refusal'
+        $registered.Running = if ($failure -ceq 'missing task instance') { $null } else { $running }
+        $running.State = 3
+        $message = ''
+        try { $null = Start-LabMinionSessionHelper -RegisteredTask $registered -SessionId 12 -Desktop $desktop }
+        catch { $message = $_.Exception.Message }
+        Assert-SetupHandoff ($message.Contains('Task Scheduler') -and $message.Contains('No screen/input readiness is claimed') -and $message.Contains('Do not run the helper as administrator')) "Helper failure must be actionable and cannot report success: $failure."
+    }
+}
+
 $payload = Join-Path ([IO.Path]::GetTempPath()) ('Lab Minion Bundle Root ' + [guid]::NewGuid().ToString('N'))
 $unrelatedWorkingDirectory = Join-Path ([IO.Path]::GetTempPath()) ('Unrelated Working Directory ' + [guid]::NewGuid().ToString('N'))
 $streamPayload = Join-Path ([IO.Path]::GetTempPath()) ('Lab Minion Stream Fixture ' + [guid]::NewGuid().ToString('N'))
@@ -169,6 +198,18 @@ return [pscustomobject]@{Validated=$true;Recovery=$null}
     $response = Invoke-PreviewWorker -PayloadDirectory $streamPayload -Case 'warning and auxiliary streams before a validated preview'
     Assert-WorkerWarnings -Response $response -RegistrationKey $project.registration_key
     Assert-SetupHandoff ($response.Result.Preview -eq $true -and $response.Result.Validated -eq $true -and -not $response.Result.Success -and $null -eq $response.Result.ServiceState -and $null -eq $response.Result.AgentStatus) 'A warning-bearing validated preview must remain parseable without claiming an installed or enrolled device.'
+    Assert-NoInstallation
+
+    $helperFailureResult = @'
+if ($ValidateOnly) { return [pscustomobject]@{Validated=$true;Recovery=$null} }
+$task = [pscustomobject]@{}
+$task | Add-Member -MemberType ScriptMethod -Name RunEx -Value { throw 'Fixture Task Scheduler launch refused.' }
+$null = Start-LabMinionSessionHelper -RegisteredTask $task -SessionId 12 -Desktop 'C:\Program Files\Lab Minion\minion-desktop.exe'
+throw 'A refused helper launch must not reach installation success.'
+'@
+    [IO.File]::WriteAllText($fixtureInstaller, ($installerParameters + "`r`n" + $helperFailureResult), (New-Object Text.UTF8Encoding($true)))
+    $response = Invoke-PreviewWorker -PayloadDirectory $streamPayload -InputData @{Operation='install';Preview=$false;Request=@{DeviceName='Test Device'}} -Case 'actual helper launch failure crosses worker boundary'
+    Assert-SetupHandoff (-not $response.Result.Success -and $response.Result.Message.Contains('Task Scheduler') -and $response.Result.Message.Contains('No screen/input readiness is claimed') -and $response.Result.Message.Contains('Do not run the helper as administrator')) 'An automatic helper launch failure must remain an actionable setup failure, not installed/Ready success.'
     Assert-NoInstallation
 
     $uninstallerParameters = @'

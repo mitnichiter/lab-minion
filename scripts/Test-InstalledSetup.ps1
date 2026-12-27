@@ -21,6 +21,48 @@ $archiveRoot = Join-Path $env:ProgramData 'LabMinion-Retired'
 $configPath = Join-Path $dataDirectory 'config.toml'
 $deviceName = 'CI-' + $env:GITHUB_RUN_ID
 
+function Assert-SmokeGuiHelper {
+    param([Parameter(Mandatory)][string]$Path)
+    $stream = [IO.File]::OpenRead($Path)
+    $reader = New-Object IO.BinaryReader($stream)
+    try {
+        if ($reader.ReadUInt16() -ne 0x5a4d) { throw 'The installed helper is not a Windows executable.' }
+        $stream.Position = 0x3c
+        $pe = $reader.ReadInt32()
+        if ($pe -lt 64 -or $pe -gt $stream.Length - 96) { throw 'The installed helper has an invalid PE header.' }
+        $stream.Position = $pe
+        if ($reader.ReadUInt32() -ne 0x4550) { throw 'The installed helper has an invalid PE signature.' }
+        $stream.Position = $pe + 24
+        if ($reader.ReadUInt16() -notin @(0x10b, 0x20b)) { throw 'The installed helper has an unsupported optional header.' }
+        $stream.Position = $pe + 24 + 68
+        if ($reader.ReadUInt16() -ne 2) { throw 'The installed interactive helper must use the Windows GUI subsystem, not a console.' }
+    } finally { $reader.Dispose() }
+}
+
+function Assert-SmokeSessionAndFirewall {
+    param([Parameter(Mandatory)]$Installation)
+    $desktop = Join-Path $installDirectory 'minion-desktop.exe'
+    Assert-SmokeGuiHelper $desktop
+    $task = Get-ScheduledTask -TaskName LabMinion.SessionHelper -TaskPath '\' -ErrorAction Stop
+    Assert-LabMinionSessionTaskOwnership -Task $task -Desktop $desktop -ConfigPath $configPath
+    $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    $expectedState = if ($sessionId -eq 0) { 'NoInteractiveSession' } else { 'LaunchedNoticePending' }
+    if (-not $Installation.PSObject.Properties['HelperLaunch'] -or $Installation.HelperLaunch.State -cne $expectedState -or
+        $Installation.HelperLaunch.SessionId -ne $sessionId -or
+        $Installation.HelperLaunch.NoticeAcknowledged -isnot [bool] -or $Installation.HelperLaunch.NoticeAcknowledged) {
+        throw 'Real setup did not report honest current-session helper activation and pending monitoring notice.'
+    }
+    if ($sessionId -gt 0) {
+        $helpers = @(Get-CimInstance -ClassName Win32_Process -Filter ("Name='minion-desktop.exe' AND SessionId=" + $sessionId) |
+            Where-Object { [string]::Equals([string]$_.ExecutablePath, $desktop, [StringComparison]::OrdinalIgnoreCase) })
+        if ($helpers.Count -ne 1) { throw 'The installed helper was not launched exactly once in the current interactive session.' }
+    }
+    foreach ($name in @('LabMinion.TlsLan', 'LabMinion.Mdns')) {
+        $rule = @(Get-NetFirewallRule -Name $name -ErrorAction Stop)
+        Assert-LabMinionFirewallOwnership -RuleName $name -ExpectedProgram (Join-Path $installDirectory 'minion-agent.exe') -Rule $rule -Applications @($rule | Get-NetFirewallApplicationFilter) -Ports @($rule | Get-NetFirewallPortFilter) -Addresses @($rule | Get-NetFirewallAddressFilter)
+        if ([int]$rule[0].Profile -ne 7 -or [string]$rule[0].Enabled -ne 'True') { throw 'Fresh setup must explicitly enable Domain, Private and Public on only the app-owned LocalSubnet rules.' }
+    }
+}
 function Assert-NoSmokeInstallation {
     foreach ($path in @($installDirectory, $dataDirectory)) {
         if (Test-Path -LiteralPath $path) { throw 'Real installation smoke requires absent install and data directories.' }
@@ -179,7 +221,8 @@ try {
     # Refuse to take over anything that appeared during staging.
     Assert-NoSmokeInstallation
     $installationAttempted = $true
-    $null = Invoke-SmokeDeployment -Operation install -Stage 'Real worker install and enrollment'
+    $installation = Invoke-SmokeDeployment -Operation install -Stage 'Real worker install and enrollment'
+    Assert-SmokeSessionAndFirewall $installation
     $service = Get-Service -Name LabMinion -ErrorAction Stop
     try { $service.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Running, (New-TimeSpan -Seconds 30)) }
     finally { $service.Dispose() }
@@ -244,4 +287,4 @@ if ($failure) {
     throw $failure
 }
 if ($cleanupFailure) { throw $cleanupFailure }
-Write-Output 'Real hosted-runner smoke passed: install, cloud enrollment, Running service, certificate-authenticated enrolled status, confirmed cloud retirement, resource removal, and protected data archival.'
+Write-Output 'Real hosted-runner smoke passed: install, Limited logon task with bounded recovery, honest current-session helper activation, GUI subsystem, app-bound LocalSubnet profile7 firewall, cloud enrollment, Running service, certificate-authenticated enrolled status, confirmed cloud retirement, resource removal, and protected data archival.'

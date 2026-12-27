@@ -72,7 +72,7 @@ pub async fn run_with_state(
         .serve(server::router(state.clone()).into_make_service_with_connect_info::<SocketAddr>());
     tokio::pin!(server);
     tokio::pin!(shutdown);
-    tracing::info!(bind=%bind,mode=if state.config.local_only {"local_only"}else if state.config.cloud.is_none(){"pending_enrollment"}else{"enrolled"},"Lab Minion TLS agent starting; desktop helper must connect manually unless deployed by the installer");
+    tracing::info!(bind=%bind,mode=if state.config.local_only {"local_only"}else if state.config.cloud.is_none(){"pending_enrollment"}else{"enrolled"},"Lab Minion TLS agent starting; interactive helper startup is managed by the installer");
     let mut collector_done = false;
     let mut uploader_done = false;
     let (mut result, server_done) = tokio::select! {
@@ -184,6 +184,19 @@ async fn upload_loop(
         match (upload, sync_result) {
             (Ok(_), Ok(())) => delay = baseline,
             (upload, sync_result) => {
+                if upload
+                    .as_ref()
+                    .err()
+                    .into_iter()
+                    .chain(sync_result.as_ref().err())
+                    .any(|error| {
+                        error
+                            .downcast_ref::<crate::cloud::CloudRejection>()
+                            .is_some_and(|rejection| matches!(rejection.0, 401 | 403 | 410))
+                    })
+                {
+                    state.retire_authority();
+                }
                 // Errors from these adapters contain status/operation only, never bearer credentials.
                 if let Err(error) = upload {
                     tracing::warn!(error=%error,"Cloud ingest failed; history remains queued");

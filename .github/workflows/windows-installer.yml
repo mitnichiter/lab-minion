@@ -2,12 +2,6 @@ name: Windows installer
 
 on:
   workflow_dispatch:
-    inputs:
-      native_bundle_run_id:
-        description: 'Reuse verified native binaries from a successful Windows installer run'
-        required: false
-        default: ''
-        type: string
   push:
     branches: [main]
     paths:
@@ -21,7 +15,6 @@ on:
 
 permissions:
   contents: read
-  actions: read
 
 concurrency:
   group: windows-installer-${{ github.ref }}
@@ -31,45 +24,34 @@ concurrency:
 jobs:
   installer:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - name: Check installer path regression without installing
+      - name: Check installer ownership, helper activation and cleanup without installing
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           & .\scripts\Test-SetupModel.ps1
           & .\scripts\Test-SetupHandoff.ps1
           & .\scripts\Test-DeploymentOwnership.ps1
-      - name: Restore verified native executables
-        id: native
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.native_bundle_run_id != '' }}
-        shell: powershell
-        env:
-          GH_TOKEN: ${{ github.token }}
-          NATIVE_BUNDLE_RUN_ID: ${{ inputs.native_bundle_run_id }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          & .\scripts\Restore-SetupNative.ps1 -RunId $env:NATIVE_BUNDLE_RUN_ID
-          'reused=true' >> $env:GITHUB_OUTPUT
       - uses: dtolnay/rust-toolchain@stable
-        if: ${{ steps.native.outputs.reused != 'true' }}
-      - uses: Swatinem/rust-cache@v2
-        if: ${{ steps.native.outputs.reused != 'true' }}
+      - name: Cache native dependencies and Cargo-validated workspace intermediates
+        uses: Swatinem/rust-cache@v2
         with:
-          cache-on-failure: true
-          prefix-key: windows-native-v2
+          cache-on-failure: false
+          prefix-key: windows-native-v3-stream2
           cache-workspace-crates: true
-      - name: Check scoped Rust behavior
-        run: cargo test -p minion-agent -p minion-setup
-        if: ${{ steps.native.outputs.reused != 'true' }}
-      - name: Build Windows executables
-        run: cargo build --release -p minion-agent -p minion-desktop -p minion-setup
-        if: ${{ steps.native.outputs.reused != 'true' }}
+      - name: Ensure actual hosted Media Foundation load runtime
+        shell: powershell
+        run: .\scripts\Initialize-HostedMediaFoundation.ps1
+      - name: Test native video, replay controls, desktop lifecycle and setup
+        run: cargo test --locked -p minion-core -p minion-desktop -p minion-agent -p minion-setup
+      - name: Build all current Windows native source
+        run: cargo build --locked --release --workspace
       - name: Bundle single-file graphical installer
         shell: powershell
         run: .\scripts\Package-Release.ps1
-      - name: Install, enroll, verify service, and uninstall on hosted Windows
+      - name: Install, enroll, verify service and automatic helper, then retire and uninstall
         shell: powershell
         timeout-minutes: 8
         run: .\scripts\Test-InstalledSetup.ps1

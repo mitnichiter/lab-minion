@@ -296,11 +296,11 @@ private fun DeviceDetail(model: AdminUiModel, device: DeviceRecord, snapshot: La
                 TextButton(onClick = { onDialog(AdminDialog.Release(device.deviceId)) }, modifier = Modifier.weight(1f), enabled = !operation.busy && sample?.capabilities?.inputLock == true) { Text("Release input") }
                 TextButton(onClick = { model.loadPolicy(device.deviceId); onDialog(AdminDialog.Policy(device.deviceId)) }, modifier = Modifier.weight(1f), enabled = !operation.busy) { Text("Website policy") }
             }
-            if (sample?.capabilities?.screenCapture != true) Caption("Screen capture is not advertised by this agent.")
-            if (sample?.capabilities?.inputLock != true) Caption("Input control is not advertised by this agent.")
+            if (sample?.capabilities?.screenCapture != true) Caption("Screen helper is not ready. Sign in to Windows and acknowledge the monitoring notice.")
+            if (sample?.capabilities?.inputLock != true) Caption("Input helper is not ready. Check the signed-in Windows session and its monitoring notice.")
             if (command != null && commandDevice == device.deviceId) {
                 HorizontalDivider()
-                Text("Cloud command: ${command!!.status}", fontWeight = FontWeight.Medium)
+                Text("Command: ${command!!.status}", fontWeight = FontWeight.Medium)
                 Caption("Expires ${formatTime(command!!.expiresAt)} · ${command!!.commandId.take(8)}")
                 command!!.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 TextButton(model::refreshCommand, enabled = !operation.busy) { Text("Refresh command status") }

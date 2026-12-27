@@ -43,6 +43,7 @@ export async function rpc(name: string, args: Record<string, unknown>, registrat
     if (error.code === "42501") throw new HttpError(403, "Forbidden");
     if (error.code === "54000") throw new HttpError(429, "Rate limit exceeded");
     if (error.code === "P0002") throw new HttpError(404, "Not found");
+    if (error.code === "LM409") throw new HttpError(409, "Command identity conflict");
     if (registration && error.code === "23505") throw new HttpError(409, "Device name already in use");
     if (["P0001", "23505", "23514", "22P02", "22007", "22008", "22003"].includes(error.code)) throw new HttpError(400, "Request rejected");
     throw new HttpError(503, "Database operation unavailable");

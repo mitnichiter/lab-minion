@@ -132,14 +132,135 @@ fn replay_guard_survives_reopen_and_never_reapplies_completed_command() {
         assert_eq!(db.command(id).unwrap().unwrap().status, "queued");
     }
     let mut db = Spool::open(&path, 1024 * 1024, 86400).unwrap();
-    assert!(db
-        .reserve_command(id, expires, "instructor", "unlock", &body, &event())
-        .is_err());
+    let duplicate = db
+        .reserve_command(
+            id,
+            expires + Duration::seconds(30),
+            "instructor",
+            "unlock",
+            &body,
+            &event(),
+        )
+        .unwrap();
+    assert!(!duplicate.inserted);
+    assert_eq!(
+        duplicate.receipt.expires_at.timestamp(),
+        expires.timestamp()
+    );
     db.mark_dispatched(id).unwrap();
     assert!(db.finish_command(id, true, None, &event()).unwrap());
     assert!(!db
         .finish_command(id, false, Some("Late duplicate result"), &event())
         .unwrap());
     assert_eq!(db.command(id).unwrap().unwrap().status, "applied");
+    assert!(db.next_command().unwrap().is_none());
+}
+
+#[test]
+fn duplicate_identity_checks_actor_device_kind_and_payload_even_after_completion() {
+    let mut db = Spool::memory(1024 * 1024, 86400).unwrap();
+    let id = Uuid::new_v4();
+    let expiry = Utc::now() + Duration::seconds(60);
+    let body = json!({"command_id":id,"payload":{"duration_secs":10,"message":"Pause"}});
+    let audit = event();
+    assert!(
+        db.reserve_command(id, expiry, "teacher", "lock", &body, &audit)
+            .unwrap()
+            .inserted
+    );
+    db.mark_dispatched(id).unwrap();
+    db.finish_command(id, true, None, &audit).unwrap();
+    let mut changed = body.clone();
+    changed["payload"]["duration_secs"] = json!(20);
+    assert!(db
+        .reserve_command(id, expiry, "teacher", "lock", &changed, &audit)
+        .is_err());
+    assert!(db
+        .reserve_command(id, expiry, "other", "lock", &body, &audit)
+        .is_err());
+    assert!(db
+        .reserve_command(id, expiry, "teacher", "unlock", &body, &audit)
+        .is_err());
+    let mut other_device = audit.clone();
+    other_device.device_id = Uuid::new_v4();
+    assert!(db
+        .reserve_command(id, expiry, "teacher", "lock", &body, &other_device)
+        .is_err());
+    let original = db
+        .reserve_command(
+            id,
+            expiry + Duration::seconds(30),
+            "teacher",
+            "lock",
+            &body,
+            &audit,
+        )
+        .unwrap();
+    assert!(!original.inserted);
+    assert_eq!(original.receipt.status, "applied");
+    assert_eq!(original.receipt.expires_at.timestamp(), expiry.timestamp());
+    assert!(db.command_for_actor(id, "other").unwrap().is_none());
+}
+
+#[test]
+fn expiry_and_restart_preserve_terminal_claims_without_reapplication() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("commands.sqlite");
+    let expiry = Utc::now() + Duration::seconds(60);
+    let expired_id = Uuid::new_v4();
+    let dispatched_id = Uuid::new_v4();
+    let audit = event();
+    let body = |id| json!({"command_id":id,"payload":null});
+    {
+        let mut db = Spool::open(&path, 1024 * 1024, 86400).unwrap();
+        db.reserve_command(
+            expired_id,
+            expiry,
+            "teacher",
+            "unlock",
+            &body(expired_id),
+            &audit,
+        )
+        .unwrap();
+        db.reserve_command(
+            dispatched_id,
+            expiry,
+            "teacher",
+            "unlock",
+            &body(dispatched_id),
+            &audit,
+        )
+        .unwrap();
+        db.mark_dispatched(dispatched_id).unwrap();
+        assert!(db.mark_dispatched(dispatched_id).is_err());
+        db.prune(Utc::now() + Duration::days(3)).unwrap();
+        db.revoke_authority().unwrap();
+    }
+    let mut db = Spool::open(&path, 1024 * 1024, 86400).unwrap();
+    assert!(db.authority_revoked().unwrap());
+    for (id, expected) in [(expired_id, "expired"), (dispatched_id, "failed")] {
+        let claim = db
+            .reserve_command(
+                id,
+                expiry + Duration::seconds(30),
+                "teacher",
+                "unlock",
+                &body(id),
+                &audit,
+            )
+            .unwrap();
+        assert!(!claim.inserted);
+        assert_eq!(claim.receipt.status, expected);
+        assert_eq!(claim.receipt.expires_at.timestamp(), expiry.timestamp());
+        assert!(claim.receipt.error.is_some());
+        db.mark_cloud_command(id).unwrap();
+    }
+    let results = db.cloud_results().unwrap();
+    assert!(results
+        .iter()
+        .any(|r| r.command_id == expired_id && r.status == "expired"));
+    assert!(results
+        .iter()
+        .any(|r| r.command_id == dispatched_id && r.status == "failed"));
     assert!(db.next_command().unwrap().is_none());
 }

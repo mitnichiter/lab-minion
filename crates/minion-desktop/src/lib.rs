@@ -11,12 +11,7 @@ mod native;
 #[cfg(windows)]
 mod registry;
 
-pub struct CapturedFrame {
-    pub width: u32,
-    pub height: u32,
-    pub captured_at: DateTime<Utc>,
-    pub jpeg: Vec<u8>,
-}
+pub mod video;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LockStatus {
@@ -54,8 +49,8 @@ pub fn plan_website_policy(policy: &WebsitePolicy) -> Result<Value> {
 
 #[cfg(windows)]
 pub use native::{
-    capture_jpeg, lock_interaction, lock_status, preview_notice, preview_overlay, protect_secret,
-    show_notice, unlock_interaction, unprotect_secret,
+    lock_interaction, lock_status, preview_notice, preview_overlay, protect_secret, show_notice,
+    unlock_interaction, unprotect_secret,
 };
 #[cfg(windows)]
 pub use registry::{apply_website_policy, remove_website_policy};
@@ -69,9 +64,6 @@ mod unsupported {
     }
     pub fn unprotect_secret(_: &[u8]) -> Result<Vec<u8>> {
         bail!("Windows DPAPI is unavailable on this platform")
-    }
-    pub fn capture_jpeg(_: u32, _: u8) -> Result<CapturedFrame> {
-        bail!("Windows desktop capture is unavailable on this platform")
     }
     pub fn show_notice(_: &str, _: &str) -> Result<bool> {
         bail!("Windows interactive notice is unavailable on this platform")

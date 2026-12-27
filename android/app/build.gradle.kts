@@ -5,6 +5,13 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+val stableKeystore = providers.environmentVariable("LABMINION_ANDROID_KEYSTORE_PATH")
+    .map { rootProject.file(it) }
+    .getOrElse(rootProject.file("../.local/android-signing/admin-release.p12"))
+fun signingSecret(name: String): String =
+    providers.environmentVariable(name).orNull?.takeIf { it.isNotBlank() }
+        ?: error("Missing stable Android signing credential: $name. Use scripts/Set-AndroidSigning.ps1 -ExportEnvironment or the authorized GitHub workflow.")
+
 android {
     namespace = "dev.labminion.admin"
     compileSdk = 35
@@ -12,9 +19,23 @@ android {
         applicationId = "dev.labminion.admin"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+    signingConfigs {
+        create("stablePrivate") {
+            check(stableKeystore.isFile) { "Stable Android signing keystore is missing; ephemeral debug signing is not permitted." }
+            storeFile = stableKeystore
+            storeType = "PKCS12"
+            storePassword = signingSecret("LABMINION_ANDROID_STORE_PASSWORD")
+            keyAlias = signingSecret("LABMINION_ANDROID_KEY_ALIAS")
+            keyPassword = signingSecret("LABMINION_ANDROID_KEY_PASSWORD")
+        }
+    }
+    buildTypes {
+        getByName("debug") { signingConfig = signingConfigs.getByName("stablePrivate") }
+        getByName("release") { signingConfig = signingConfigs.getByName("stablePrivate") }
     }
     buildFeatures { compose = true }
     compileOptions {
@@ -59,5 +80,7 @@ dependencies {
     androidTestImplementation(platform("androidx.compose:compose-bom:2025.04.01"))
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:core-ktx:1.6.1")
+    androidTestImplementation("androidx.test.ext:junit-ktx:1.2.1")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

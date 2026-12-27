@@ -13,12 +13,17 @@ import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 import okhttp3.OkHttpClient
 
-internal fun registeredCertificateClient(pem: String): OkHttpClient {
+internal fun registeredCertificateClient(pem: String, endpoint: dev.labminion.admin.core.LanEndpoint? = null): OkHttpClient {
     require(pem.length in 1..16 * 1024 && !pem.contains("PRIVATE KEY")) { "A registered public TLS certificate is required." }
     val factory = CertificateFactory.getInstance("X.509")
     val certificates = factory.generateCertificates(ByteArrayInputStream(pem.toByteArray(Charsets.US_ASCII)))
     require(certificates.size == 1) { "Exactly one registered public TLS certificate is required." }
     val registered = certificates.single() as X509Certificate
+    if (endpoint != null) {
+        require(registered.subjectAlternativeNames.orEmpty().any { it.size >= 2 && it[0] == 2 && (it[1] as? String)?.equals(endpoint.tlsHost, ignoreCase = true) == true }) {
+            "Update the PC agent: its registered TLS certificate needs the stable ${endpoint.tlsHost} hostname."
+        }
+    }
     val store = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null); setCertificateEntry("registered-device", registered) }
     val managers = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(store) }
     val delegate = managers.trustManagers.filterIsInstance<X509TrustManager>().single()
@@ -34,9 +39,18 @@ internal fun registeredCertificateClient(pem: String): OkHttpClient {
         }
     }
     val tls = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }
-    return boundedClient().newBuilder().sslSocketFactory(tls.socketFactory, trust)
-        .pingInterval(5, TimeUnit.SECONDS).readTimeout(12, TimeUnit.SECONDS).build()
-    // OkHttp's default hostname verifier is deliberately retained, including for IP addresses.
+    val builder = boundedClient().newBuilder().sslSocketFactory(tls.socketFactory, trust)
+        .pingInterval(5, TimeUnit.SECONDS).readTimeout(12, TimeUnit.SECONDS)
+    if (endpoint != null) {
+        builder.followRedirects(false).followSslRedirects(false).dns { hostname ->
+            if (!hostname.equals(endpoint.tlsHost, ignoreCase = true)) throw java.net.UnknownHostException("Unregistered LAN TLS hostname")
+            endpoint.addresses().flatMap { host ->
+                try { java.net.InetAddress.getAllByName(host).toList() } catch (_: java.net.UnknownHostException) { emptyList() }
+            }.distinct().take(8).ifEmpty { throw java.net.UnknownHostException("No reachable address was discovered for this PC") }
+        }
+    }
+    // OkHttp's default hostname verifier is deliberately retained on every LAN route.
+    return builder.build()
 }
 
 internal fun instantMillis(value: String): Long? = try { Instant.parse(value).toEpochMilli() } catch (_: java.time.format.DateTimeParseException) { null }

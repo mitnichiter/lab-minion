@@ -23,6 +23,7 @@ Deno.test("rejects ownership mixing, unknown fields and unsupported versions", (
   const mixed = fixture(); mixed.history[0].device_id = other;
   throws(() => validateIngest(mixed, now), InvalidInput);
   throws(() => validateIngest({ ...fixture(), extra: true }, now), InvalidInput);
+  throws(() => validateIngest({ ...fixture(), schema_version: 2 }, now), InvalidInput);
   const version = fixture(); version.latest.schema_version = 2;
   throws(() => validateIngest(version, now), InvalidInput);
 });
@@ -76,10 +77,18 @@ Deno.test("fixed setup request body can be capped at 16 KiB", async () => {
   const request = new Request("http://localhost", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ data: "x".repeat(16 * 1024) }) });
   await rejects(() => readJson(request, 16 * 1024), InvalidInput);
 });
-Deno.test("device sync rejects result status and unbounded audit details", () => {
-  validateSync({ schema_version: 1, audit: [], command_results: [{ command_id: boot, status: "applied", error: null }] }, now);
-  throws(() => validateSync({ schema_version: 1, audit: [], command_results: [{ command_id: boot, status: "queued", error: null }] }, now), InvalidInput);
-  throws(() => validateSync({ schema_version: 1, audit: [{ event_id: boot, device_id: device, actor: "admin", action: "session.lock", occurred_at: "2026-12-26T10:00:00Z", command_id: null, outcome: "applied", details: "x".repeat(8193) }], command_results: [] }, now), InvalidInput);
+Deno.test("device sync v2 is explicit while v1 results remain valid and bounded", () => {
+  for (const schema_version of [1, 2]) {
+    for (const status of ["applied", "failed", "expired"]) {
+      const payload = { schema_version, audit: [], command_results: [{ command_id: boot, status, error: null }] };
+      deepStrictEqual(validateSync(payload, now), payload);
+    }
+    throws(() => validateSync({ schema_version, audit: [], command_results: [{ command_id: boot, status: "queued", error: null }] }, now), InvalidInput);
+    throws(() => validateSync({ schema_version, audit: [{ event_id: boot, device_id: device, actor: "admin", action: "session.lock", occurred_at: "2026-12-26T10:00:00Z", command_id: null, outcome: "applied", details: "x".repeat(8193) }], command_results: [] }, now), InvalidInput);
+  }
+  for (const schema_version of [0, 3, "2", null]) {
+    throws(() => validateSync({ schema_version, audit: [], command_results: [] }, now), InvalidInput);
+  }
 });
 Deno.test("streamed body limit counts UTF-8 bytes without trusting Content-Length", async () => {
   const body = JSON.stringify({ value: "é".repeat(MAX_BYTES / 2) });
