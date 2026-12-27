@@ -3,6 +3,7 @@ package dev.labminion.admin.video
 import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.PixelCopy
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -60,9 +61,18 @@ class VideoSurfaceSmokeTest {
                 assertTrue("MediaCodec must report actual Surface renders", source.metrics.value.renderedFrames >= 3)
                 val pixels = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
                 try {
-                    val copied = CompletableDeferred<Int>()
-                    compose.runOnIdle { PixelCopy.request(view, pixels, { copied.complete(it) }, Handler(Looper.getMainLooper())) }
-                    assertEquals("The decoded Surface must contain pixels", PixelCopy.SUCCESS, withTimeout(2_000) { copied.await() })
+                    val deadline = SystemClock.elapsedRealtime() + 2_000
+                    var copyResult: Int
+                    do {
+                        val copied = CompletableDeferred<Int>()
+                        compose.runOnIdle { PixelCopy.request(view, pixels, { copied.complete(it) }, Handler(Looper.getMainLooper())) }
+                        val remaining = (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(1)
+                        copyResult = withTimeout(remaining) { copied.await() }
+                        if (copyResult != PixelCopy.ERROR_SOURCE_NO_DATA && copyResult != PixelCopy.ERROR_TIMEOUT) break
+                        if (SystemClock.elapsedRealtime() >= deadline) break
+                        delay(16)
+                    } while (true)
+                    assertEquals("The decoded Surface must contain pixels", PixelCopy.SUCCESS, copyResult)
                     val colors = mutableSetOf<Int>()
                     for (y in 1..8) for (x in 1..8) colors.add(pixels.getPixel(x * (pixels.width - 1) / 9, y * (pixels.height - 1) / 9))
                     assertTrue("Generated color pattern must render, not black/placeholder output", colors.size >= 4)

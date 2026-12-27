@@ -91,7 +91,8 @@ class SurfaceVideoDecoder {
                             val fresh = configuredGeneration == stream.generation &&
                                 inFlight.firstOrNull()?.let { System.nanoTime() - it <= VideoStream.MAX_QUEUE_AGE_NANOS } == true
                             if (inFlight.isNotEmpty()) inFlight.removeFirst()
-                            current.releaseOutputBuffer(outputIndex, fresh)
+                            if (fresh) current.releaseOutputBuffer(outputIndex, System.nanoTime())
+                            else current.releaseOutputBuffer(outputIndex, false)
                             if (!fresh) { stream.resync(); break }
                         } else if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                             val actual = current.outputFormat
