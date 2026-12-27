@@ -20,10 +20,39 @@ function Assert-LabMinionAdministrator {
 
 function Invoke-LabMinionNative {
     param([Parameter(Mandatory)][string]$FilePath, [string[]]$Arguments = @())
-    & $FilePath @Arguments
-    if ($LASTEXITCODE -ne 0) {
-        throw "Native command failed (exit $LASTEXITCODE): $([IO.Path]::GetFileName($FilePath))"
-    }
+    $startInfo = New-Object Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $FilePath
+    $startInfo.Arguments = ($Arguments | ForEach-Object { ConvertTo-LabMinionWindowsArgument $_ }) -join ' '
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.StandardOutputEncoding = New-Object Text.UTF8Encoding($false)
+    $startInfo.StandardErrorEncoding = New-Object Text.UTF8Encoding($false)
+    $process = New-Object Diagnostics.Process
+    $process.StartInfo = $startInfo
+    try {
+        if (-not $process.Start()) { throw "Could not start native command: $([IO.Path]::GetFileName($FilePath))" }
+        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        # Drain both pipes concurrently, but never forward stderr: it can contain credentials.
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(60000)) {
+            try { $process.Kill() } catch [InvalidOperationException] { }
+            throw "Native command exceeded 60 seconds: $([IO.Path]::GetFileName($FilePath))"
+        }
+        foreach ($readTask in @($stdoutTask, $stderrTask)) {
+            $remaining = [int][Math]::Max(0, 60000 - $deadline.ElapsedMilliseconds)
+            if (-not $readTask.Wait($remaining)) { throw "Native command output did not close within 60 seconds: $([IO.Path]::GetFileName($FilePath))" }
+        }
+        $reader = New-Object IO.StringReader($stdoutTask.GetAwaiter().GetResult())
+        try {
+            while ($null -ne ($line = $reader.ReadLine())) { Write-Output $line }
+        } finally { $reader.Dispose() }
+        if ($process.ExitCode -ne 0) {
+            throw "Native command failed (exit $($process.ExitCode)): $([IO.Path]::GetFileName($FilePath))"
+        }
+    } finally { $process.Dispose() }
 }
 
 function Get-LabMinionFullPath {

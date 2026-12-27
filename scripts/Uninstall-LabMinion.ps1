@@ -84,8 +84,22 @@ if ($service) {
 }
 if (Test-Path -LiteralPath $desktop -PathType Leaf) { $null = Invoke-LabMinionNative $desktop @('policy-remove') }
 if ($task) {
-    if ($task.State -eq 'Running') { Stop-ScheduledTask -TaskName LabMinion.SessionHelper -TaskPath '\' }
+    Stop-ScheduledTask -TaskName LabMinion.SessionHelper -TaskPath '\'
     Unregister-ScheduledTask -TaskName LabMinion.SessionHelper -TaskPath '\' -Confirm:$false
+}
+# Task Scheduler stops asynchronously. Wait only for this installation's remaining helpers.
+$desktopProcessIds = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='minion-desktop.exe'" |
+    Where-Object { [string]::Equals([string]$_.ExecutablePath, $desktop, [StringComparison]::OrdinalIgnoreCase) } |
+    ForEach-Object { [int]$_.ProcessId })
+if ($desktopProcessIds.Count -gt 0) {
+    $processWaitErrors = @()
+    Wait-Process -Id $desktopProcessIds -Timeout 10 -ErrorAction SilentlyContinue -ErrorVariable processWaitErrors
+    foreach ($waitError in $processWaitErrors) {
+        # A helper can exit between the CIM snapshot and Wait-Process opening its PID.
+        if ($waitError.FullyQualifiedErrorId -notlike 'NoProcessFoundForGivenId,*') {
+            throw 'The installed session helper did not finish stopping within 10 seconds; owned files were not deleted. Retry uninstall after the helper exits.'
+        }
+    }
 }
 foreach ($name in $firewallNames) { if (Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue) { Remove-NetFirewallRule -Name $name } }
 if (Test-Path -LiteralPath $uninstallKey) { Remove-Item -LiteralPath $uninstallKey -Force }

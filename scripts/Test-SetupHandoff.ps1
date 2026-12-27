@@ -153,6 +153,37 @@ try {
     $project = @{url='https://example.supabase.co';registration_key=('A' * 43);publishable_key='public';lab_id='test';lab_name='Test Lab'}
     [IO.File]::WriteAllText((Join-Path $payload 'supabase\project.json'), (ConvertTo-Json $project), (New-Object Text.UTF8Encoding($false)))
     Assert-SetupHandoff (-not (Test-Path -LiteralPath (Join-Path $payload 'Deployment.Common.ps1'))) 'The fixture must retain the shipped bundle-root/scripts layout, without a root-level helper workaround.'
+    # A windowed child reproduces the GUI-subsystem wait regression without installation.
+    $nativeFixture = Join-Path $payload 'Native GUI Fixture.exe'
+    $nativeFixtureSource = @'
+using System;
+using System.Text;
+using System.Threading;
+internal static class __TYPE__ {
+    private static int Main(string[] arguments) {
+        int exitCode = Int32.Parse(arguments[0]);
+        Console.Error.WriteLine("fixture-private-credential-must-not-escape");
+        Thread.Sleep(100);
+        if (exitCode == 0) {
+            for (int index = 1; index < arguments.Length; index++)
+                Console.WriteLine("arg:" + Convert.ToBase64String(Encoding.UTF8.GetBytes(arguments[index])));
+            Console.WriteLine("gui-command-completed");
+        }
+        return exitCode;
+    }
+}
+'@
+    $nativeFixtureSource = $nativeFixtureSource.Replace('__TYPE__', ('LabMinionNativeFixture' + [guid]::NewGuid().ToString('N')))
+    Add-Type -TypeDefinition $nativeFixtureSource -OutputAssembly $nativeFixture -OutputType WindowsApplication
+    $nativeArguments = @('', 'two words', 'a"b', 'C:\tail\', 'space and tail\')
+    $nativeOutput = @(Invoke-LabMinionNative -FilePath $nativeFixture -Arguments (@('0') + $nativeArguments) *>&1)
+    $expectedNativeOutput = @($nativeArguments | ForEach-Object { 'arg:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($_)) }) + @('gui-command-completed')
+    Assert-SetupHandoff (($nativeOutput -join "`n") -ceq ($expectedNativeOutput -join "`n")) 'Native GUI invocation must wait for completion, preserve stdout lines and every Windows argument, and never forward private stderr.'
+    $nativeFailure = @(& {
+        try { Invoke-LabMinionNative -FilePath $nativeFixture -Arguments @('17') }
+        catch { $_.Exception.Message }
+    } *>&1)
+    Assert-SetupHandoff ($nativeFailure.Count -eq 1 -and $nativeFailure[0] -ceq 'Native command failed (exit 17): Native GUI Fixture.exe') 'A GUI child failure must use its actual exit code without forwarding its private stderr.'
 
     Push-Location $unrelatedWorkingDirectory
     $locationPushed = $true

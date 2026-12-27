@@ -1304,6 +1304,7 @@ dependencies = [
  "ctrlc",
  "futures-util",
  "minion-core",
+ "parking_lot",
  "reqwest",
  "rustls",
  "rustls-pemfile",
@@ -1314,6 +1315,7 @@ dependencies = [
  "uuid",
  "windows 0.62.2",
  "windows-capture",
+ "windows-future",
  "windows-sys 0.59.0",
 ]
 

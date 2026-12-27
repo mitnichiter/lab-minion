@@ -77,10 +77,15 @@ impl TestWindow {
 pub(super) async fn run() -> Result<VideoBenchmark> {
     // Capture exactly this newly created window, never the desktop underneath it.
     // No network, audio, files, screenshots, or stored encoded samples.
-    let (window_guard, window) = tokio::task::spawn_blocking(TestWindow::open).await??;
+    let (window_guard, window) = tokio::task::spawn_blocking(TestWindow::open)
+        .await
+        .context("Benchmark window task")?
+        .context("Benchmark generated-window creation")?;
     let mut capture =
         tokio::task::spawn_blocking(move || platform::start(VideoConfig::default(), Some(window)))
-            .await??;
+            .await
+            .context("Benchmark capture task")?
+            .context("Benchmark generated-window capture startup")?;
     let info = capture.info();
     let first = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -110,7 +115,7 @@ pub(super) async fn run() -> Result<VideoBenchmark> {
                 bail!("Benchmark capture ended before its one-second measurement completed")
             }
             Ok(Some(frame)) => {
-                let frame = frame?;
+                let frame = frame.context("Benchmark measurement frame")?;
                 count += 1;
                 bytes += frame.payload.len() as u64;
                 let delivered_us = capture.control.shared.origin.elapsed().as_micros() as u64;
@@ -122,7 +127,10 @@ pub(super) async fn run() -> Result<VideoBenchmark> {
     }
     let elapsed = began.elapsed();
     let control = capture.control.clone();
-    tokio::task::spawn_blocking(move || control.stop()).await??;
+    tokio::task::spawn_blocking(move || control.stop())
+        .await
+        .context("Benchmark capture stop task")?
+        .context("Benchmark capture shutdown")?;
     drop(capture);
     drop(window_guard);
     ensure!(
@@ -155,7 +163,7 @@ fn window_thread(
         uuid::Uuid::new_v4()
     );
     let class = HSTRING::from(title.as_str());
-    let instance = unsafe { GetModuleHandleW(None)? };
+    let instance = unsafe { GetModuleHandleW(None).context("Benchmark GetModuleHandleW")? };
     let wc = WNDCLASSW {
         lpfnWndProc: Some(window_proc),
         hInstance: instance.into(),
@@ -195,7 +203,8 @@ fn window_thread(
             None,
             Some(instance.into()),
             None,
-        )?
+        )
+        .context("Benchmark CreateWindowExW")?
     };
     struct Destroy(HWND);
     impl Drop for Destroy {
@@ -215,7 +224,7 @@ fn window_thread(
         unsafe { SetTimer(Some(hwnd), 1, 15, None) } != 0,
         "Could not start generated-motion timer"
     );
-    let window = Window::from_name(&title)?;
+    let window = Window::from_name(&title).context("Benchmark WGC window lookup")?;
     sender
         .send(Ok((hwnd.0 as usize, window)))
         .map_err(|_| anyhow::anyhow!("Benchmark window receiver disconnected"))?;

@@ -9,19 +9,31 @@ use std::{
 use windows::{
     core::{Interface, GUID},
     Win32::{
-        Graphics::Direct3D11::*,
+        Foundation::{HMODULE, HWND, WAIT_FAILED},
+        Graphics::{
+            Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0},
+            Direct3D11::*,
+            Dxgi::*,
+            Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST},
+        },
         Media::MediaFoundation::*,
         System::{
             Com::*,
             Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
+            Threading::GetCurrentThreadId,
             Variant::*,
+            WinRT::{
+                CreateDispatcherQueueController, DispatcherQueueOptions, RoInitialize,
+                RoUninitialize, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, RO_INIT_MULTITHREADED,
+            },
         },
+        UI::WindowsAndMessaging::*,
     },
 };
 use windows_capture::{
-    capture::{CaptureControl, Context, GraphicsCaptureApiHandler},
+    capture::{Context, GraphicsCaptureApiHandler},
     frame::Frame,
-    graphics_capture_api::InternalCaptureControl,
+    graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl},
     monitor::Monitor,
     settings::*,
     window::Window,
@@ -29,6 +41,10 @@ use windows_capture::{
 
 #[path = "video_dxgi.rs"]
 mod dxgi;
+
+#[path = "video_convert.rs"]
+mod convert;
+use convert::Converter;
 
 const POLL: Duration = Duration::from_millis(2);
 const START_TIMEOUT: Duration = Duration::from_secs(5);
@@ -40,7 +56,9 @@ struct MediaRuntime;
 impl MediaRuntime {
     fn new() -> Result<Self> {
         unsafe {
-            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            CoInitializeEx(None, COINIT_MULTITHREADED)
+                .ok()
+                .context("Encoder CoInitializeEx(MTA)")?;
         }
         if let Err(error) = unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) } {
             unsafe {
@@ -100,7 +118,8 @@ impl GraphicsCaptureApiHandler for Handler {
         unsafe {
             let _was_protected = ctx
                 .device_context
-                .cast::<ID3D11Multithread>()?
+                .cast::<ID3D11Multithread>()
+                .context("Capture QueryInterface(ID3D11Multithread)")?
                 .SetMultithreadProtected(true);
         }
         let (raw, receiver) = sync::sync_channel(FRAME_QUEUE);
@@ -174,7 +193,10 @@ impl GraphicsCaptureApiHandler for Handler {
 }
 impl Handler {
     fn capture(&mut self, frame: &Frame) -> Result<()> {
-        let timestamp = frame.timestamp()?.Duration;
+        let timestamp = frame
+            .timestamp()
+            .context("WGC frame SystemRelativeTime")?
+            .Duration;
         ensure!(
             timestamp >= 0,
             "Graphics Capture returned a negative timestamp"
@@ -204,7 +226,7 @@ impl Handler {
         } else {
             // Three reusable GPU snapshots isolate WGC's recycled texture from asynchronous encoding.
             desc.Usage = D3D11_USAGE_DEFAULT;
-            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+            desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
             desc.CPUAccessFlags = 0;
             desc.MiscFlags = 0;
             desc.ArraySize = 1;
@@ -212,7 +234,14 @@ impl Handler {
             for _ in 0..FRAME_QUEUE {
                 let mut texture = None;
                 unsafe {
-                    device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+                    device
+                        .CreateTexture2D(&desc, None, Some(&mut texture))
+                        .with_context(|| {
+                            format!(
+                                "Capture CreateTexture2D {}x{} format={:?}",
+                                desc.Width, desc.Height, desc.Format
+                            )
+                        })?;
                 }
                 self.slots.push(Arc::new(Slot {
                     texture: texture.context("D3D11 returned no capture texture")?,
@@ -265,32 +294,6 @@ impl Drop for Handler {
     }
 }
 
-struct WgcSession {
-    capture: Option<CaptureControl<Handler, anyhow::Error>>,
-    shared: Arc<Shared>,
-}
-impl WgcSession {
-    fn is_finished(&self) -> bool {
-        self.capture
-            .as_ref()
-            .is_none_or(|capture| capture.is_finished())
-    }
-    fn stop(&mut self) -> Result<()> {
-        self.shared.stop.store(true, Ordering::Release);
-        if let Some(capture) = self.capture.take() {
-            capture
-                .stop()
-                .map_err(|error| anyhow::anyhow!("Graphics Capture shutdown failed: {error}"))?;
-        }
-        Ok(())
-    }
-}
-impl Drop for WgcSession {
-    fn drop(&mut self) {
-        let _ = self.stop();
-    }
-}
-
 pub(super) fn start(config: VideoConfig, window: Option<Window>) -> Result<VideoCapture> {
     if window.is_some() {
         return start_wgc(config, window);
@@ -316,52 +319,25 @@ fn start_wgc(config: VideoConfig, window: Option<Window>) -> Result<VideoCapture
         config,
         shared: shared.clone(),
         frames: sender.clone(),
-        ready: ready_tx,
+        ready: ready_tx.clone(),
         epoch_us,
         backend: "windows-graphics-capture-d3d11",
         rotation: 0,
     };
-    // Default settings deliberately avoid Windows 11-only border/interval/dirty-region APIs.
-    let capture: CaptureControl<Handler, anyhow::Error> = if let Some(window) = window {
-        Handler::start_free_threaded(settings(window, flags))
-    } else {
-        let monitor = Monitor::primary().context("No primary interactive display is available")?;
-        Handler::start_free_threaded(settings(monitor, flags))
-    }.map_err(|e| anyhow::anyhow!("Windows Graphics Capture could not start: {e}. Requires Windows 10 version 1903 or newer with WGC, D3D11 and Media Foundation enabled; older/unsupported Windows variants are not a 60fps capture backend."))?;
-    // CaptureControl has no stop-on-drop guarantee, including when thread spawn fails.
-    let mut capture = WgcSession {
-        capture: Some(capture),
-        shared: shared.clone(),
-    };
-    // Supervision observes WGC failures even when no more frame callbacks arrive.
-    let (stop_tx, stop_rx) = sync::sync_channel::<()>(1);
-    let supervisor_shared = shared.clone();
-    let supervisor = match thread::Builder::new()
-        .name("minion-video-capture".into())
+    let worker_shared = shared.clone();
+    let worker = thread::Builder::new()
+        .name("minion-wgc-capture".into())
         .spawn(move || {
-            while !capture.is_finished() && !supervisor_shared.stop.load(Ordering::Acquire) {
-                match stop_rx.recv_timeout(Duration::from_millis(10)) {
-                    Ok(()) | Err(sync::RecvTimeoutError::Disconnected) => break,
-                    Err(sync::RecvTimeoutError::Timeout) => {}
-                }
-            }
-            let requested = supervisor_shared.stop.swap(true, Ordering::AcqRel);
-            let result = capture.stop();
+            let result = capture_wgc(flags, window);
             if let Err(error) = &result {
-                let _ = sender.try_send(Err(anyhow::anyhow!("{error:#}")));
-            } else if !requested {
-                let _ = sender.try_send(Err(anyhow::anyhow!(
-                    "Graphics Capture stopped unexpectedly"
-                )));
+                let message = format!("{error:#}");
+                let _ = ready_tx.try_send(Err(anyhow::anyhow!(message.clone())));
+                let _ = sender.try_send(Err(anyhow::anyhow!(message)));
             }
+            worker_shared.stop.store(true, Ordering::Release);
             result
-        }) {
-        Ok(supervisor) => supervisor,
-        Err(error) => {
-            shared.stop.store(true, Ordering::Release);
-            return Err(error.into());
-        }
-    };
+        })
+        .context("WGC capture thread creation")?;
     let control = VideoCaptureControl {
         shared: shared.clone(),
     };
@@ -370,32 +346,198 @@ fn start_wgc(config: VideoConfig, window: Option<Window>) -> Result<VideoCapture
         .lock()
         .map_err(|_| anyhow::anyhow!("Video shutdown lock poisoned"))? =
         Some(Box::new(move || {
-            let _ = stop_tx.try_send(());
-            supervisor
+            worker
                 .join()
-                .map_err(|_| anyhow::anyhow!("Capture supervisor panicked"))?
+                .map_err(|_| anyhow::anyhow!("WGC capture thread panicked"))?
         }));
     let startup = ready_rx
         .recv_timeout(START_TIMEOUT)
         .context("Timed out initializing the capture/encoder pipeline (no usable first frame)")
-        .and_then(|r| r);
+        .and_then(|result| result);
     if let Err(error) = startup {
         let _ = control.stop();
         return Err(error);
     }
     Ok(VideoCapture { frames, control })
 }
-fn settings<T: TryInto<GraphicsCaptureItemType>>(item: T, flags: Flags) -> Settings<Flags, T> {
-    Settings::new(
+
+struct CaptureApartment;
+impl Drop for CaptureApartment {
+    fn drop(&mut self) {
+        unsafe { RoUninitialize() };
+    }
+}
+struct CaptureDispatcher(Option<windows::System::DispatcherQueueController>);
+impl CaptureDispatcher {
+    fn shutdown(&mut self) -> Result<()> {
+        let Some(controller) = self.0.take() else {
+            return Ok(());
+        };
+        // Capture-item closure may have queued WM_QUIT before its callbacks were removed.
+        // Only the shutdown completion below may terminate the dispatcher's final pump.
+        let mut stale = MSG::default();
+        while unsafe { PeekMessageW(&mut stale, None, WM_QUIT, WM_QUIT, PM_REMOVE) }.as_bool() {}
+        let action = controller
+            .ShutdownQueueAsync()
+            .context("WGC dispatcher ShutdownQueueAsync")?;
+        action
+            .SetCompleted(&windows_future::AsyncActionCompletedHandler::new(|_, _| {
+                unsafe { PostQuitMessage(0) };
+                Ok(())
+            }))
+            .context("WGC dispatcher shutdown completion")?;
+        let mut message = MSG::default();
+        loop {
+            let status = unsafe { GetMessageW(&mut message, None, 0, 0) }.0;
+            if status == 0 {
+                break;
+            }
+            ensure!(status != -1, "WGC dispatcher shutdown message loop failed");
+            unsafe {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        action
+            .GetResults()
+            .context("WGC dispatcher shutdown result")
+    }
+}
+impl Drop for CaptureDispatcher {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+fn capture_wgc(flags: Flags, window: Option<Window>) -> Result<()> {
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.context("WGC RoInitialize(MTA)")?;
+    let _apartment = CaptureApartment;
+    let mut dispatcher = CaptureDispatcher(Some(
+        unsafe {
+            CreateDispatcherQueueController(DispatcherQueueOptions {
+                dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_NONE,
+            })
+        }
+        .context("WGC CreateDispatcherQueueController")?,
+    ));
+    let monitor = Monitor::primary().context("WGC primary monitor")?;
+    let monitor_handle = if let Some(window) = &window {
+        unsafe { MonitorFromWindow(HWND(window.as_raw_hwnd()), MONITOR_DEFAULTTONEAREST) }.0
+    } else {
+        monitor.as_raw_hmonitor()
+    };
+    let item: GraphicsCaptureItemType = if let Some(window) = window {
+        window
+            .try_into()
+            .context("WGC generated/selected window capture item")?
+    } else {
+        monitor
+            .try_into()
+            .context("WGC primary monitor capture item")?
+    };
+    let factory: IDXGIFactory1 =
+        unsafe { CreateDXGIFactory1() }.context("WGC CreateDXGIFactory1")?;
+    let mut selected = None;
+    'adapters: for adapter_index in 0..32 {
+        let adapter = match unsafe { factory.EnumAdapters1(adapter_index) } {
+            Ok(adapter) => adapter,
+            Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(error) => return Err(error).context("WGC EnumAdapters1"),
+        };
+        for output_index in 0..32 {
+            let output = match unsafe { adapter.EnumOutputs(output_index) } {
+                Ok(output) => output,
+                Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(error) => return Err(error).context("WGC EnumOutputs"),
+            };
+            if unsafe { output.GetDesc() }
+                .context("WGC output GetDesc")?
+                .Monitor
+                .0
+                == monitor_handle
+            {
+                selected = Some(adapter);
+                break 'adapters;
+            }
+        }
+    }
+    let adapter = selected.context("WGC capture monitor has no DXGI adapter")?;
+    let mut device = None;
+    let mut context = None;
+    unsafe {
+        D3D11CreateDevice(
+            &adapter
+                .cast::<IDXGIAdapter>()
+                .context("WGC QueryInterface(IDXGIAdapter)")?,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            Some(&[D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+    }
+    .context("WGC D3D11CreateDevice(BGRA|VIDEO_SUPPORT, same display adapter)")?;
+    let device = device.context("WGC D3D11 device missing")?;
+    let context = context.context("WGC D3D11 context missing")?;
+    let shared = flags.shared.clone();
+    let callback = Arc::new(parking_lot::Mutex::new(Handler::new(Context {
+        flags,
+        device: device.clone(),
+        device_context: context.clone(),
+    })?));
+    let failure = Arc::new(parking_lot::Mutex::new(None));
+    let mut capture = GraphicsCaptureApi::new(
+        device,
+        context,
         item,
+        callback.clone(),
         CursorCaptureSettings::Default,
         DrawBorderSettings::Default,
         SecondaryWindowSettings::Default,
         MinimumUpdateIntervalSettings::Default,
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
-        flags,
+        unsafe { GetCurrentThreadId() },
+        failure.clone(),
     )
+    .context("WGC GraphicsCaptureApi::new(custom video device)")?;
+    let halt = capture.halt_handle();
+    let result = (|| -> Result<()> {
+        capture.start_capture().context("WGC StartCapture")?;
+        let mut message = MSG::default();
+        while !shared.stop.load(Ordering::Acquire) && !halt.load(Ordering::Acquire) {
+            while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if message.message == WM_QUIT {
+                    return Ok(());
+                }
+                unsafe {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+            let status =
+                unsafe { MsgWaitForMultipleObjectsEx(None, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+            if status == WAIT_FAILED {
+                return Err(windows::core::Error::from_thread()).context("WGC message wait");
+            }
+        }
+        Ok(())
+    })();
+    shared.stop.store(true, Ordering::Release);
+    drop(capture);
+    drop(callback);
+    let shutdown = dispatcher.shutdown();
+    result?;
+    shutdown?;
+    if let Some(error) = failure.lock().take() {
+        return Err(error).context("WGC capture callback");
+    }
+    Ok(())
 }
 fn qpc_us() -> Result<u64> {
     let mut ticks = 0;
@@ -437,13 +579,34 @@ impl Transform {
         }
     }
     fn output(&mut self) -> Result<Option<IMFSample>> {
+        self.output_with(None)
+    }
+    fn output_with(&mut self, supplied: Option<IMFSample>) -> Result<Option<IMFSample>> {
         unsafe {
-            let info = self.inner.GetOutputStreamInfo(0)?;
+            let info = self
+                .inner
+                .GetOutputStreamInfo(0)
+                .context("MFT GetOutputStreamInfo(0)")?;
             let provides = info.dwFlags
                 & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
                     as u32
                 != 0;
-            let sample = if provides {
+            let sample_kind = if supplied.is_some() {
+                "caller-dxgi"
+            } else if provides {
+                "mft-owned"
+            } else {
+                "caller-memory"
+            };
+            let sample = if let Some(sample) = supplied {
+                ensure!(
+                    info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 == 0,
+                    "MFT rejects caller DXGI samples: flags={:#x} cbSize={}",
+                    info.dwFlags,
+                    info.cbSize
+                );
+                Some(sample)
+            } else if provides {
                 None
             } else {
                 if self.allocated.is_none() {
@@ -451,16 +614,29 @@ impl Transform {
                         info.cbSize <= self.max_output,
                         "MFT output buffer exceeds the bounded video budget"
                     );
-                    let sample = MFCreateSample()?;
+                    let sample = MFCreateSample().context("MFT output MFCreateSample")?;
                     let buffer = MFCreateAlignedMemoryBuffer(
                         info.cbSize.max(self.max_output),
                         info.cbAlignment.saturating_sub(1),
-                    )?;
-                    sample.AddBuffer(&buffer)?;
+                    )
+                    .with_context(|| {
+                        format!(
+                            "MFT MFCreateAlignedMemoryBuffer bytes={} alignment={}",
+                            info.cbSize.max(self.max_output),
+                            info.cbAlignment.saturating_sub(1)
+                        )
+                    })?;
+                    sample
+                        .AddBuffer(&buffer)
+                        .context("MFT output sample AddBuffer")?;
                     self.allocated = Some(sample);
                 }
                 let sample = self.allocated.as_ref().unwrap();
-                sample.GetBufferByIndex(0)?.SetCurrentLength(0)?;
+                sample
+                    .GetBufferByIndex(0)
+                    .context("MFT output GetBufferByIndex")?
+                    .SetCurrentLength(0)
+                    .context("MFT output SetCurrentLength(0)")?;
                 Some(sample.clone())
             };
             let mut output = Output {
@@ -478,12 +654,22 @@ impl Transform {
                 Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(None),
                 Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                     // A changed output type must be renegotiated before any subsequent input.
-                    let ty = self.inner.GetOutputAvailableType(0, 0)?;
-                    self.inner.SetOutputType(0, &ty, 0)?;
+                    let ty = self
+                        .inner
+                        .GetOutputAvailableType(0, 0)
+                        .context("MFT stream-change GetOutputAvailableType")?;
+                    self.inner
+                        .SetOutputType(0, &ty, 0)
+                        .context("MFT stream-change SetOutputType")?;
                     self.allocated = None;
                     bail!("MFT output format changed; restart the bounded video session")
                 }
-                Err(error) => Err(error.into()),
+                Err(error) => Err(error).with_context(|| {
+                    format!(
+                        "MFT ProcessOutput flags={:#x} cbSize={} align={} sample={sample_kind}",
+                        info.dwFlags, info.cbSize, info.cbAlignment
+                    )
+                }),
             }
         }
     }
@@ -553,12 +739,19 @@ impl Encoder {
         // Own immediately so all negotiation failures flush/shutdown the activated MFT.
         let transform = Transform::new(inner, MAX_ACCESS_UNIT as u32);
         unsafe {
-            let attributes = transform.inner.GetAttributes()?;
+            let attributes = transform
+                .inner
+                .GetAttributes()
+                .context("H.264 GetAttributes")?;
             let asynchronous = attributes.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0;
             if asynchronous {
-                attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+                attributes
+                    .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
+                    .context("H.264 MF_TRANSFORM_ASYNC_UNLOCK")?;
             }
-            attributes.SetUINT32(&MF_LOW_LATENCY, 1)?;
+            attributes
+                .SetUINT32(&MF_LOW_LATENCY, 1)
+                .context("H.264 MF_LOW_LATENCY")?;
             if hardware {
                 ensure!(
                     attributes.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0,
@@ -566,41 +759,82 @@ impl Encoder {
                 );
                 transform
                     .inner
-                    .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
+                    .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
+                    .context("H.264 SET_D3D_MANAGER")?;
             }
-            let codec: ICodecAPI = transform.inner.cast()?;
+            let codec: ICodecAPI = transform
+                .inner
+                .cast()
+                .context("H.264 QueryInterface(ICodecAPI)")?;
             set_bool(&codec, &CODECAPI_AVLowLatencyMode, true)
                 .context("H.264 encoder does not support low-latency operation")?;
-            set_u32(&codec, &CODECAPI_AVEncCommonRateControlMode, 0)?; // CBR
-            set_u32(&codec, &CODECAPI_AVEncCommonMeanBitRate, config.bitrate_bps)?;
+            set_u32(&codec, &CODECAPI_AVEncCommonRateControlMode, 0)
+                .context("H.264 rate-control CBR")?;
+            set_u32(&codec, &CODECAPI_AVEncCommonMeanBitRate, config.bitrate_bps)
+                .context("H.264 mean bitrate")?;
             set_u32(&codec, &CODECAPI_AVEncCommonQualityVsSpeed, 0).ok();
             set_u32(&codec, &CODECAPI_AVEncMPVDefaultBPictureCount, 0).ok();
-            set_u32(&codec, &CODECAPI_AVEncMPVGOPSize, config.target_fps)?;
+            set_u32(&codec, &CODECAPI_AVEncMPVGOPSize, config.target_fps)
+                .context("H.264 GOP size")?;
             ensure!(
                 codec.IsSupported(&CODECAPI_AVEncVideoForceKeyFrame).is_ok(),
                 "H.264 encoder cannot force recovery keyframes"
             );
-            let output = video_type(&MFVideoFormat_H264, size, config.target_fps)?;
-            output.SetUINT32(&MF_MT_AVG_BITRATE, config.bitrate_bps)?;
-            output.SetUINT32(&MF_MT_MPEG2_PROFILE, 66)?; // Baseline excludes reordered B pictures.
-            transform.inner.SetOutputType(0, &output, 0)?;
-            let input = video_type(&MFVideoFormat_NV12, size, config.target_fps)?;
-            input.SetUINT32(&MF_MT_DEFAULT_STRIDE, size.0)?;
-            input.SetUINT32(&MF_MT_SAMPLE_SIZE, size.0 * size.1 * 3 / 2)?;
-            transform.inner.SetInputType(0, &input, 0)?;
+            let output = video_type(&MFVideoFormat_H264, size, config.target_fps)
+                .context("H.264 output media type")?;
+            output
+                .SetUINT32(&MF_MT_AVG_BITRATE, config.bitrate_bps)
+                .context("H.264 MF_MT_AVG_BITRATE")?;
+            output
+                .SetUINT32(&MF_MT_MPEG2_PROFILE, 66)
+                .context("H.264 baseline profile")?;
+            transform
+                .inner
+                .SetOutputType(0, &output, 0)
+                .with_context(|| {
+                    format!(
+                        "H.264 SetOutputType {}x{}@{} bitrate={}",
+                        size.0, size.1, config.target_fps, config.bitrate_bps
+                    )
+                })?;
+            let input = video_type(&MFVideoFormat_NV12, size, config.target_fps)
+                .context("H.264 NV12 input media type")?;
+            input
+                .SetUINT32(&MF_MT_DEFAULT_STRIDE, size.0)
+                .context("H.264 NV12 default stride")?;
+            input
+                .SetUINT32(&MF_MT_SAMPLE_SIZE, size.0 * size.1 * 3 / 2)
+                .context("H.264 NV12 sample size")?;
+            transform
+                .inner
+                .SetInputType(0, &input, 0)
+                .with_context(|| {
+                    format!(
+                        "H.264 SetInputType NV12 {}x{}@{}",
+                        size.0, size.1, config.target_fps
+                    )
+                })?;
             // Some drivers reject one-shot controls until both media types are negotiated.
-            set_u32(&codec, &CODECAPI_AVEncVideoForceKeyFrame, 1)?;
+            set_u32(&codec, &CODECAPI_AVEncVideoForceKeyFrame, 1)
+                .context("H.264 initial force-keyframe control")?;
             let events = if asynchronous {
-                Some(transform.inner.cast::<IMFMediaEventGenerator>()?)
+                Some(
+                    transform
+                        .inner
+                        .cast::<IMFMediaEventGenerator>()
+                        .context("H.264 QueryInterface(IMFMediaEventGenerator)")?,
+                )
             } else {
                 None
             };
             transform
                 .inner
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
+                .context("H.264 NOTIFY_BEGIN_STREAMING")?;
             transform
                 .inner
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+                .context("H.264 NOTIFY_START_OF_STREAM")?;
             let mut encoder = Self {
                 transform,
                 codec,
@@ -616,12 +850,19 @@ impl Encoder {
     }
     fn read_configuration(&mut self) -> Result<()> {
         unsafe {
-            let ty = self.transform.inner.GetOutputCurrentType(0)?;
+            let ty = self
+                .transform
+                .inner
+                .GetOutputCurrentType(0)
+                .context("H.264 GetOutputCurrentType")?;
             if let Ok(size) = ty.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) {
                 ensure!(size <= 128 * 1024, "Oversized H.264 configuration");
                 let mut bytes = vec![0; size as usize];
-                ty.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut bytes, None)?;
-                self.framer.configuration(&bytes)?;
+                ty.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut bytes, None)
+                    .context("H.264 GetBlob(sequence header)")?;
+                self.framer
+                    .configuration(&bytes)
+                    .context("H.264 decoder configuration")?;
             }
         }
         Ok(())
@@ -633,11 +874,15 @@ impl Encoder {
                 let event = match unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
                     Ok(event) => event,
                     Err(error) if error.code() == MF_E_NO_EVENTS_AVAILABLE => break,
-                    Err(error) => return Err(error.into()),
+                    Err(error) => return Err(error).context("H.264 GetEvent(NO_WAIT)"),
                 };
                 unsafe {
-                    event.GetStatus()?.ok()?;
-                    match event.GetType()? {
+                    event
+                        .GetStatus()
+                        .context("H.264 event GetStatus")?
+                        .ok()
+                        .context("H.264 asynchronous event failure")?;
+                    match event.GetType().context("H.264 event GetType")? {
                         n if n == METransformNeedInput.0 as u32 => {
                             self.need_input = (self.need_input + 1).min(FRAME_QUEUE)
                         }
@@ -656,7 +901,10 @@ impl Encoder {
     }
     fn input(&mut self, sample: &IMFSample) -> Result<()> {
         unsafe {
-            self.transform.inner.ProcessInput(0, sample, 0)?;
+            self.transform
+                .inner
+                .ProcessInput(0, sample, 0)
+                .context("H.264 ProcessInput(NV12)")?;
         }
         if self.events.is_some() {
             self.need_input -= 1;
@@ -667,20 +915,31 @@ impl Encoder {
         if self.events.is_some() && self.have_output == 0 {
             return Ok(None);
         }
-        let Some(sample) = self.transform.output()? else {
+        let Some(sample) = self.transform.output().context("H.264 output")? else {
             return Ok(None);
         };
         if self.events.is_some() {
             self.have_output -= 1;
         }
-        let pts = unsafe { sample.GetSampleTime()? };
+        let pts = unsafe {
+            sample
+                .GetSampleTime()
+                .context("H.264 output GetSampleTime")?
+        };
         ensure!(pts >= 0, "H.264 encoder returned a negative timestamp");
         if self.framer.sps.is_empty() || self.framer.pps.is_empty() {
             self.read_configuration()?;
         }
-        let buffer = unsafe { sample.ConvertToContiguousBuffer()? };
-        let lock = BufferLock::new(&buffer)?;
-        let (bytes, idr) = self.framer.access_unit(lock.bytes())?;
+        let buffer = unsafe {
+            sample
+                .ConvertToContiguousBuffer()
+                .context("H.264 ConvertToContiguousBuffer")?
+        };
+        let lock = BufferLock::new(&buffer).context("H.264 output buffer lock")?;
+        let (bytes, idr) = self
+            .framer
+            .access_unit(lock.bytes())
+            .context("H.264 Annex-B framing")?;
         Ok(Some((bytes, idr, pts as u64 / 10)))
     }
 }
@@ -772,17 +1031,24 @@ fn set_bool(codec: &ICodecAPI, key: &GUID, value: bool) -> Result<()> {
 }
 fn video_type(subtype: &GUID, size: (u32, u32), fps: u32) -> Result<IMFMediaType> {
     unsafe {
-        let ty = MFCreateMediaType()?;
-        ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        ty.SetGUID(&MF_MT_SUBTYPE, subtype)?;
-        ty.SetUINT64(&MF_MT_FRAME_SIZE, ((size.0 as u64) << 32) | size.1 as u64)?;
-        ty.SetUINT64(&MF_MT_FRAME_RATE, ((fps as u64) << 32) | 1)?;
-        ty.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
-        ty.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        let ty = MFCreateMediaType().context("MFCreateMediaType")?;
+        ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .context("MF_MT_MAJOR_TYPE")?;
+        ty.SetGUID(&MF_MT_SUBTYPE, subtype)
+            .context("MF_MT_SUBTYPE")?;
+        ty.SetUINT64(&MF_MT_FRAME_SIZE, ((size.0 as u64) << 32) | size.1 as u64)
+            .context("MF_MT_FRAME_SIZE")?;
+        ty.SetUINT64(&MF_MT_FRAME_RATE, ((fps as u64) << 32) | 1)
+            .context("MF_MT_FRAME_RATE")?;
+        ty.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)
+            .context("MF_MT_PIXEL_ASPECT_RATIO")?;
+        ty.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+            .context("MF_MT_INTERLACE_MODE")?;
         ty.SetUINT32(
             &MF_MT_ALL_SAMPLES_INDEPENDENT,
             u32::from(*subtype != MFVideoFormat_H264),
-        )?;
+        )
+        .context("MF_MT_ALL_SAMPLES_INDEPENDENT")?;
         Ok(ty)
     }
 }
@@ -825,108 +1091,15 @@ impl Drop for BufferLock<'_> {
     }
 }
 
-struct Converter {
-    transform: Transform,
-    cpu: Option<IMFMediaBuffer>,
-    bytes: u32,
-}
-impl Converter {
-    fn new(
-        config: VideoConfig,
-        source: (u32, u32),
-        output: (u32, u32),
-        manager: &IMFDXGIDeviceManager,
-        software: bool,
-        rotation: u32,
-    ) -> Result<Self> {
+struct VideoSamples(IMFVideoSampleAllocatorEx);
+impl Drop for VideoSamples {
+    fn drop(&mut self) {
         unsafe {
-            let inner: IMFTransform =
-                CoCreateInstance(&CLSID_VideoProcessorMFT, None, CLSCTX_INPROC_SERVER)?;
-            let transform = Transform::new(inner, output.0 * output.1 * 3 / 2);
-            let attributes = transform.inner.GetAttributes()?;
-            attributes.SetUINT32(&MF_XVP_DISABLE_FRC, 1)?;
-            attributes.SetUINT32(&MF_LOW_LATENCY, 1)?;
-            attributes.SetUINT32(&MF_XVP_CALLER_ALLOCATES_OUTPUT, 0)?;
-            transform
-                .inner
-                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
-            let input = video_type(&MFVideoFormat_ARGB32, source, config.target_fps)?;
-            input.SetUINT32(&MF_MT_DEFAULT_STRIDE, source.0 * 4)?;
-            input.SetUINT32(&MF_MT_VIDEO_ROTATION, rotation)?;
-            transform.inner.SetInputType(0, &input, 0)?;
-            let output_type = video_type(&MFVideoFormat_NV12, output, config.target_fps)?;
-            transform.inner.SetOutputType(0, &output_type, 0)?;
-            if rotation != 0 {
-                transform
-                    .inner
-                    .cast::<IMFVideoProcessorControl>()?
-                    .SetRotation(ROTATION_NORMAL)?;
-            }
-            transform
-                .inner
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-            transform
-                .inner
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            let bytes = output.0 * output.1 * 3 / 2;
-            let cpu = if software {
-                Some(MFCreateMemoryBuffer(bytes)?)
-            } else {
-                None
-            };
-            Ok(Self {
-                transform,
-                cpu,
-                bytes,
-            })
-        }
-    }
-    fn convert(&mut self, frame: &RawFrame, fps: u32) -> Result<IMFSample> {
-        unsafe {
-            let sample = MFCreateSample()?;
-            let buffer =
-                MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &frame.slot.texture, 0, false)?;
-            sample.AddBuffer(&buffer)?;
-            sample.SetSampleTime((frame.pts_us * 10) as i64)?;
-            sample.SetSampleDuration((10_000_000 / fps) as i64)?;
-            self.transform.inner.ProcessInput(0, &sample, 0)?;
-            let converted = self.transform.output()?.context(
-                "D3D11 video processor buffered a frame despite disabled frame-rate conversion",
-            )?;
-            converted.SetSampleTime((frame.pts_us * 10) as i64)?;
-            converted.SetSampleDuration((10_000_000 / fps) as i64)?;
-            if let Some(cpu) = &self.cpu {
-                // Only the explicitly reported software encoder path reads NV12 back to CPU.
-                // At most one software sample is outstanding, so this buffer is reusable.
-                let gpu = converted.GetBufferByIndex(0)?;
-                let pixels: IMF2DBuffer = gpu.cast()?;
-                let mut pointer = std::ptr::null_mut();
-                cpu.Lock(&mut pointer, None, None)?;
-                struct Unlock<'a>(&'a IMFMediaBuffer);
-                impl Drop for Unlock<'_> {
-                    fn drop(&mut self) {
-                        unsafe {
-                            let _ = self.0.Unlock();
-                        }
-                    }
-                }
-                let _unlock = Unlock(cpu);
-                pixels.ContiguousCopyTo(std::slice::from_raw_parts_mut(
-                    pointer,
-                    self.bytes as usize,
-                ))?;
-                cpu.SetCurrentLength(self.bytes)?;
-                let result = MFCreateSample()?;
-                result.AddBuffer(cpu)?;
-                result.SetSampleTime((frame.pts_us * 10) as i64)?;
-                result.SetSampleDuration((10_000_000 / fps) as i64)?;
-                Ok(result)
-            } else {
-                Ok(converted)
-            }
+            let _ = self.0.UninitializeSampleAllocator();
         }
     }
 }
+
 fn encode_loop(
     config: VideoConfig,
     device: ID3D11Device,
@@ -960,21 +1133,25 @@ fn encode_loop(
     let mut manager = None;
     let mut token = 0;
     unsafe {
-        MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+        MFCreateDXGIDeviceManager(&mut token, &mut manager).context("MFCreateDXGIDeviceManager")?;
     }
     let manager = manager.context("Media Foundation returned no D3D11 device manager")?;
     unsafe {
-        manager.ResetDevice(&device, token)?;
+        manager
+            .ResetDevice(&device, token)
+            .context("DXGI device manager ResetDevice(capture device)")?;
     }
     let mut encoder = Encoder::new(config, size, &manager)?;
     let mut converter = Converter::new(
+        &device,
         config,
         (first.width, first.height),
         size,
         &manager,
         !encoder.hardware,
         rotation,
-    )?;
+    )
+    .context("Video processor initialization")?;
     *shared
         .info
         .write()

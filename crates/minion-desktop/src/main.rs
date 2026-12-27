@@ -168,7 +168,7 @@ fn diagnostic(event: &str, error: Option<&anyhow::Error>) {
     }
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         // Only local errors are passed here; remote response bodies are never logged.
-        let detail = error.map(|e| e.to_string()).unwrap_or_default();
+        let detail = error.map(|e| format!("{e:#}")).unwrap_or_default();
         let detail: String = detail
             .chars()
             .filter(|c| !c.is_control())
