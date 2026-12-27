@@ -38,6 +38,62 @@ function Get-LabMinionFullPath {
     return $full
 }
 
+function Assert-LabMinionFirewallOwnership {
+    param(
+        [Parameter(Mandatory)][string]$RuleName,
+        [Parameter(Mandatory)][string]$ExpectedProgram,
+        [Parameter(Mandatory)][AllowNull()][AllowEmptyCollection()][object[]]$Rule,
+        [Parameter(Mandatory)][AllowNull()][AllowEmptyCollection()][object[]]$Applications,
+        [Parameter(Mandatory)][AllowNull()][AllowEmptyCollection()][object[]]$Ports,
+        [Parameter(Mandatory)][AllowNull()][AllowEmptyCollection()][object[]]$Addresses
+    )
+    $mismatch = $null
+    if ($RuleName -cnotin @('LabMinion.TlsLan', 'LabMinion.Mdns')) { $mismatch = 'rule ID' }
+    elseif (@($Rule).Count -ne 1 -or @($Applications).Count -ne 1 -or @($Ports).Count -ne 1 -or @($Addresses).Count -ne 1) { $mismatch = 'rule/filter count' }
+    else {
+        $name = @($Rule[0].Name)
+        $group = @($Rule[0].Group)
+        $direction = @($Rule[0].Direction)
+        $action = @($Rule[0].Action)
+        $program = @($Applications[0].Program)
+        $localPort = @($Ports[0].LocalPort)
+        $protocol = @($Ports[0].Protocol)
+        $remoteAddress = @($Addresses[0].RemoteAddress)
+        $expectedPort = if ($RuleName -ceq 'LabMinion.TlsLan') { '48443' } else { '5353' }
+        $expectedProtocol = if ($RuleName -ceq 'LabMinion.TlsLan') { @('TCP', '6') } else { @('UDP', '17') }
+        if ($name.Count -ne 1 -or [string]$name[0] -cne $RuleName) { $mismatch = 'rule ID' }
+        elseif ($group.Count -ne 1 -or [string]$group[0] -cne 'Lab Minion') { $mismatch = 'group' }
+        elseif ($direction.Count -ne 1 -or [string]$direction[0] -ne 'Inbound') { $mismatch = 'direction' }
+        elseif ($action.Count -ne 1 -or [string]$action[0] -ne 'Allow') { $mismatch = 'action' }
+        elseif ($program.Count -ne 1 -or -not [string]::Equals([string]$program[0], $ExpectedProgram, [StringComparison]::OrdinalIgnoreCase)) { $mismatch = 'program' }
+        elseif ($localPort.Count -ne 1 -or [string]$localPort[0] -cne $expectedPort) { $mismatch = 'local port' }
+        elseif ($protocol.Count -ne 1 -or [string]$protocol[0] -cnotin $expectedProtocol) { $mismatch = 'protocol' }
+        elseif ($remoteAddress.Count -ne 1 -or [string]$remoteAddress[0] -cne 'LocalSubnet') { $mismatch = 'remote address' }
+        else {
+            # NetSecurity can expose profiles as enum flags, text, or arrays.
+            $profileFlags = 0
+            foreach ($profile in @($Rule[0].Profile)) {
+                foreach ($part in ([string]$profile).Split(',')) {
+                    $flag = 0
+                    switch ($part.Trim()) {
+                        'Domain' { $flag = 1 }
+                        'Private' { $flag = 2 }
+                        default { $null = [int]::TryParse($part.Trim(), [ref]$flag) }
+                    }
+                    if ($flag -lt 1 -or $flag -gt 3 -or ($profileFlags -band $flag) -ne 0) {
+                        $mismatch = 'profiles'
+                        break
+                    }
+                    $profileFlags = $profileFlags -bor $flag
+                }
+                if ($mismatch) { break }
+            }
+            if ($profileFlags -ne 3) { $mismatch = 'profiles' }
+        }
+    }
+    if ($mismatch) { throw "Firewall rule no longer matches this installation: $RuleName ($mismatch)" }
+}
+
 function Assert-LabMinionNoReparsePoint {
     param([Parameter(Mandatory)][string]$Path)
     $item = $Path

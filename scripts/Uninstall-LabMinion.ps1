@@ -41,22 +41,14 @@ if ($task) {
     if ($actions.Count -ne 1 -or $actions[0].Execute -cne $desktop -or $actions[0].Arguments -cne ('run --config "' + $configPath + '"')) { throw 'Session helper task does not match this installation; refusing to remove it.' }
 }
 $firewallNames = @($manifest.firewall_names)
-if (@($firewallNames | Where-Object { $_ -notin @('LabMinion.TlsLan', 'LabMinion.Mdns') }).Count -gt 0 -or @($firewallNames | Select-Object -Unique).Count -ne 2) { throw 'Unexpected firewall rules in the installation manifest.' }
+if ($firewallNames.Count -ne 2 -or @($firewallNames | Where-Object { $_ -cnotin @('LabMinion.TlsLan', 'LabMinion.Mdns') }).Count -gt 0 -or @($firewallNames | Select-Object -Unique).Count -ne 2) { throw 'Unexpected firewall rules in the installation manifest.' }
 foreach ($name in $firewallNames) {
-    $rule = Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
-    if ($rule) {
+    $rule = @(Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue)
+    if ($rule.Count -gt 0) {
         $applications = @($rule | Get-NetFirewallApplicationFilter)
         $ports = @($rule | Get-NetFirewallPortFilter)
         $addresses = @($rule | Get-NetFirewallAddressFilter)
-        $port = if ($name -ceq 'LabMinion.TlsLan') { '48443' } else { '5353' }
-        $protocol = if ($name -ceq 'LabMinion.TlsLan') { 'TCP' } else { 'UDP' }
-        if ($rule.Group -cne 'Lab Minion' -or $rule.Direction -ne 'Inbound' -or $rule.Action -ne 'Allow' -or
-            [string]$rule.Profile -cne 'Domain, Private' -or $applications.Count -ne 1 -or $applications[0].Program -cne $agent -or
-            $ports.Count -ne 1 -or [string]$ports[0].LocalPort -cne $port -or
-            ([string]$ports[0].Protocol -cne $protocol -and [string]$ports[0].Protocol -cne $(if ($protocol -eq 'TCP') { '6' } else { '17' })) -or
-            $addresses.Count -ne 1 -or @($addresses[0].RemoteAddress).Count -ne 1 -or [string]$addresses[0].RemoteAddress[0] -cne 'LocalSubnet') {
-            throw "Firewall rule no longer matches this installation: $name"
-        }
+        Assert-LabMinionFirewallOwnership -RuleName $name -ExpectedProgram $agent -Rule $rule -Applications $applications -Ports $ports -Addresses $addresses
     }
 }
 $uninstallKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\LabMinion'

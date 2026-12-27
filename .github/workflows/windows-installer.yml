@@ -2,6 +2,12 @@ name: Windows installer
 
 on:
   workflow_dispatch:
+    inputs:
+      native_bundle_run_id:
+        description: 'Reuse verified native binaries from a successful Windows installer run'
+        required: false
+        default: ''
+        type: string
   push:
     branches: [main]
     paths:
@@ -15,6 +21,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: windows-installer-${{ github.ref }}
@@ -27,20 +34,38 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
       - name: Check installer path regression without installing
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           & .\scripts\Test-SetupModel.ps1
           & .\scripts\Test-SetupHandoff.ps1
+          & .\scripts\Test-DeploymentOwnership.ps1
+      - name: Restore verified native executables
+        id: native
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.native_bundle_run_id != '' }}
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NATIVE_BUNDLE_RUN_ID: ${{ inputs.native_bundle_run_id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\scripts\Restore-SetupNative.ps1 -RunId $env:NATIVE_BUNDLE_RUN_ID
+          'reused=true' >> $env:GITHUB_OUTPUT
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ steps.native.outputs.reused != 'true' }}
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ steps.native.outputs.reused != 'true' }}
+        with:
+          cache-on-failure: true
+          prefix-key: windows-native-v2
+          cache-workspace-crates: true
       - name: Check scoped Rust behavior
         run: cargo test -p minion-agent -p minion-setup
+        if: ${{ steps.native.outputs.reused != 'true' }}
       - name: Build Windows executables
         run: cargo build --release -p minion-agent -p minion-desktop -p minion-setup
+        if: ${{ steps.native.outputs.reused != 'true' }}
       - name: Bundle single-file graphical installer
         shell: powershell
         run: .\scripts\Package-Release.ps1
