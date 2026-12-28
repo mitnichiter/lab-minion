@@ -8,7 +8,7 @@ Use Lab Minion only under an approved monitoring, access, and retention policy. 
 
 ## Downloads and release compatibility
 
-This repository and its releases are private. Sign in to GitHub with an account that has repository access, then open the [latest release](https://github.com/mitnichiter/lab-minion/releases/latest) from any authorized device. The [v0.2.1 release](https://github.com/mitnichiter/lab-minion/releases/tag/v0.2.1) contains the pinned Windows/Android combination:
+This repository and its releases are public. Open the [latest release](https://github.com/mitnichiter/lab-minion/releases/latest) to download the files without signing in to GitHub. The [v0.2.1 release](https://github.com/mitnichiter/lab-minion/releases/tag/v0.2.1) contains the pinned Windows/Android combination:
 
 | Component | Version in release v0.2.1 | Download |
 | --- | --- | --- |
@@ -17,9 +17,9 @@ This repository and its releases are private. Sign in to GitHub with an account 
 
 Compare downloaded binaries against [SHA256SUMS.txt](https://github.com/mitnichiter/lab-minion/releases/download/v0.2.1/SHA256SUMS.txt) before deployment.
 
-The Windows installer contains the agent/helper and fixed-lab connection metadata, including registration-only authority. Any recipient can technically enroll a PC into that configured lab while the key remains active, subject to backend limits; this doesn't grant telemetry reads or control of other PCs. Share it only through your authorized IT channel. It isn't a generic multi-tenant installer or an administrator client.
+The Windows installer contains the agent/helper and fixed-lab connection metadata, including registration-only authority. Any recipient can technically enroll a PC into that configured lab while the key remains active, subject to backend limits; this doesn't grant telemetry reads or control of other PCs. Install it only on approved college-owned PCs. It isn't a generic multi-tenant installer or an administrator client.
 
-The Android app has no login screen. The release APK is for the dedicated authorized administrator's installation and updates, not general distribution. Its one-use provisioning has already been claimed by that installation; a consumed bootstrap can't authorize another installation. Updating the existing phone with the same signer preserves its credentials. A fresh phone needs **separate private one-use provisioning** from the lab's authorized backend operator. Keep the APK restricted to the authorized administrator; see [Administrator provisioning](#administrator-provisioning) and [Update an existing deployment](#update-an-existing-deployment).
+The Android app has no login screen. Downloading the public APK doesn't grant administrator access. Its one-use provisioning has already been claimed by the dedicated administrator's installation; a consumed bootstrap can't authorize another installation. Updating that existing phone with the same signer preserves its credentials. A fresh phone needs **separate private one-use provisioning** from the lab's authorized backend operator. Never publish a fresh, unclaimed administrator bootstrap; see [Administrator provisioning](#administrator-provisioning) and [Update an existing deployment](#update-an-existing-deployment).
 
 The installer payload checksum detects corruption; it does not establish publisher identity. Follow your organization's publisher, APK installation, and Windows SmartScreen policies. Don't bypass security warnings.
 
@@ -260,7 +260,7 @@ Deploy SQL migrations and Edge Functions with approved Supabase tooling. Configu
 
 ### Administrator provisioning
 
-Provisioning is a controlled backend operation, separate from GitHub access or downloading the private APK:
+Provisioning is a controlled backend operation, separate from downloading the public APK:
 
 1. Have the authorized backend operator establish the intended lab administrator membership and create an independent, expiring one-use bootstrap through the server-only provisioning operation (`minion_create_admin_bootstrap`). Don't reuse installer or device credentials as administrator credentials.
 2. Privately supply provisioning JSON with nonempty `base_url`, `public_key`, and `bootstrap_code` fields to the authorized build process.
@@ -322,7 +322,7 @@ To run the same unit-test/build tasks used by the APK workflow from the reposito
   :app:testDebugUnitTest :app:testReleaseUnitTest :app:assembleRelease
 ```
 
-The release APK is `android\app\build\outputs\apk\release\app-release.apk`. The hosted workflow verifies its signature and publishes the `LabMinion-Admin-APK` artifact containing `LabMinion-Admin.apk`; test reports are separate. Both workflow artifacts and private Release APKs are controlled administrator delivery files, not general-purpose clients.
+The release APK is `android\app\build\outputs\apk\release\app-release.apk`. The hosted workflow verifies its signature and publishes the `LabMinion-Admin-APK` artifact containing `LabMinion-Admin.apk`; test reports are separate. A build containing fresh, unclaimed provisioning must remain private until that bootstrap is claimed or expires; GitHub secret storage doesn't hide credentials embedded in a downloadable APK.
 
 ### Automated checks
 
@@ -460,6 +460,6 @@ Use these references for the next task:
 
 - [Deployment guide](docs/DEPLOYMENT.md): managed-PC trust, resource ownership, real-user readiness checks, recovery, and removal.
 - [Client API reference](docs/API.md): LAN routes/scopes, video wire format, command receipts, website-policy validation, cloud endpoints, and RLS/RPC behavior.
-- [Private release downloads](https://github.com/mitnichiter/lab-minion/releases/latest): versioned installer and APK assets; sign in to GitHub with repository access and share files only with the intended authorized recipients.
+- [Release downloads](https://github.com/mitnichiter/lab-minion/releases/latest): public versioned installer and APK assets; no GitHub sign-in is required. Public download access doesn't confer backend administrator authority.
 
 The workspace declares `UNLICENSED` in `Cargo.toml`. Repository access isn't an open-source license or a grant of rights to use, modify, or redistribute this project. Third-party dependencies retain their own licenses.
